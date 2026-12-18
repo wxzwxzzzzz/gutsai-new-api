@@ -19,9 +19,14 @@ const (
 // legacySensitiveLogOtherKeys are historical top-level fields that must never
 // be written via SetPublic and must be stripped from user-visible projections.
 var legacySensitiveLogOtherKeys = []string{
+	"upstream_request_id",
+	"user_email",
+	"user_deleted",
+	"channel",
 	"channel_id",
 	"channel_name",
 	"channel_type",
+	"use_channel",
 	"reject_reason",
 }
 

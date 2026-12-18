@@ -112,12 +112,18 @@ func assignDisplayLogIds(logs []*Log, startIdx int) {
 	}
 }
 
+func (log *Log) formatForUser(displayID int) {
+	log.Id = displayID
+	log.ChannelId = 0
+	log.ChannelName = ""
+	log.UpstreamRequestId = ""
+	log.Other = formatLogOtherJSON(log.Other, logOtherVisibilityUser)
+}
+
 func formatUserLogs(logs []*Log, startIdx int) {
-	for i := range logs {
-		logs[i].ChannelName = ""
-		logs[i].Other = formatLogOtherJSON(logs[i].Other, logOtherVisibilityUser)
+	for i, log := range logs {
+		log.formatForUser(startIdx + i + 1)
 	}
-	assignDisplayLogIds(logs, startIdx)
 }
 
 // FormatAdminLogs removes root-only diagnostics while retaining operational
@@ -136,12 +142,12 @@ func FormatRootLogs(logs []*Log) {
 	}
 }
 
-func GetLogByTokenId(tokenId int) (logs []*Log, err error) {
+func GetLogByTokenId(tokenId, userId int) (logs []*Log, err error) {
 	order := "id desc"
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("")
 	}
-	err = LOG_DB.Model(&Log{}).Where("token_id = ?", tokenId).Order(order).Limit(common.MaxRecentItems).Find(&logs).Error
+	err = LOG_DB.Model(&Log{}).Where("token_id = ? AND user_id = ?", tokenId, userId).Order(order).Limit(common.MaxRecentItems).Find(&logs).Error
 	formatUserLogs(logs, 0)
 	return logs, err
 }
@@ -492,6 +498,14 @@ type LogFilter struct {
 	UpstreamRequestId string
 }
 
+func (f LogFilter) applyForUser(tx *gorm.DB, userId int) (*gorm.DB, error) {
+	if userId <= 0 {
+		return nil, common.NewMessage("Unauthorized, insufficient privileges")
+	}
+	f.Username, f.Channel, f.UpstreamRequestId = "", 0, ""
+	return f.apply(tx.Where("logs.user_id = ?", userId))
+}
+
 func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	var err error
 	if f.Type != LogTypeUnknown {
@@ -591,10 +605,38 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 	return logs, total, err
 }
 
+// GetLogUserProfiles reads only current profiles for this page from the main database.
+// No match is not evidence of a soft deletion, and usernames are log snapshots.
+func GetLogUserProfiles(ctx context.Context, logs []*Log) (map[int]*User, error) {
+	ids := types.NewSet[int]()
+	for _, log := range logs {
+		if log.UserId > 0 {
+			ids.Add(log.UserId)
+		}
+	}
+	if ids.Len() == 0 || DB == nil {
+		return nil, nil
+	}
+	// A stalled optional lookup should not hold the log page indefinitely.
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var users []*User
+	err := DB.WithContext(ctx).Unscoped().Select("id", "role", "email", "deleted_at").
+		Where("id IN ?", ids.Items()).Find(&users).Error
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[int]*User, len(users))
+	for _, user := range users {
+		byID[user.Id] = user
+	}
+	return byID, nil
+}
+
 const logSearchCountLimit = 10000
 
 func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
-	tx, err := filter.apply(LOG_DB.Where("logs.user_id = ?", userId))
+	tx, err := filter.applyForUser(LOG_DB, userId)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -649,16 +691,14 @@ func StreamAllLogs(ctx context.Context, filter LogFilter, role int, fn func(*Log
 // StreamUserLogs is StreamAllLogs for one user's own logs, shaped like the
 // user log list.
 func StreamUserLogs(ctx context.Context, userId int, filter LogFilter, fn func(*Log) error) error {
-	tx, err := filter.apply(LOG_DB.WithContext(ctx).Where("logs.user_id = ?", userId))
+	tx, err := filter.applyForUser(LOG_DB.WithContext(ctx), userId)
 	if err != nil {
 		return err
 	}
 	count := 0
 	return streamLogs(tx, "logs.id desc", func(log *Log) error {
 		count++
-		log.Id = count
-		log.ChannelName = ""
-		log.Other = formatLogOtherJSON(log.Other, logOtherVisibilityUser)
+		log.formatForUser(count)
 		return fn(log)
 	})
 }

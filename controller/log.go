@@ -3,6 +3,7 @@ package controller
 import (
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
@@ -14,24 +15,24 @@ import (
 )
 
 // logFilterFromQuery reads the log search shared by the log list and the log
-// export. Username and channel are read only for administrators.
+// export. Only the admin view accepts username, channel and upstream IDs.
 func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
 	logType, _ := strconv.Atoi(c.Query("type"))
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
 	filter := model.LogFilter{
-		Type:              logType,
-		StartTimestamp:    startTimestamp,
-		EndTimestamp:      endTimestamp,
-		ModelName:         c.Query("model_name"),
-		TokenName:         c.Query("token_name"),
-		Group:             c.Query("group"),
-		RequestId:         c.Query("request_id"),
-		UpstreamRequestId: c.Query("upstream_request_id"),
+		Type:           logType,
+		StartTimestamp: startTimestamp,
+		EndTimestamp:   endTimestamp,
+		ModelName:      c.Query("model_name"),
+		TokenName:      c.Query("token_name"),
+		Group:          c.Query("group"),
+		RequestId:      c.Query("request_id"),
 	}
 	if admin {
 		filter.Username = c.Query("username")
 		filter.Channel, _ = strconv.Atoi(c.Query("channel"))
+		filter.UpstreamRequestId = c.Query("upstream_request_id")
 	}
 	return filter
 }
@@ -54,22 +55,72 @@ func limitLogTimeRange(startTimestamp int64, endTimestamp int64) (int64, error) 
 	return startTimestamp, nil
 }
 
+// Keep live profile data off model.Log, including both export paths.
+type adminLogItem struct {
+	*model.Log
+	UserEmail   string `json:"user_email,omitempty"`
+	UserDeleted bool   `json:"user_deleted,omitempty"`
+}
+
+// AdminAuth gates the log route. User reads are role-based with a separate
+// PAT scope, not a registered Casbin resource. Legacy tokens have no grant.
+func canReadLogUserInfo(c *gin.Context) bool {
+	if c.GetInt("id") <= 0 || c.GetInt("role") < common.RoleAdminUser {
+		return false
+	}
+	return !c.GetBool("use_access_token") || service.AccessTokenScopeGranted(c.GetStringSlice("access_token_scopes"), "user:read")
+}
+
+func adminLogItemsWithProfiles(logs []*model.Log, users map[int]*model.User, role int) []adminLogItem {
+	items := make([]adminLogItem, len(logs))
+	for i, log := range logs {
+		items[i].Log = log
+		user := users[log.UserId]
+		// Match the target-role restriction of GET /api/user/:id.
+		if user == nil || !canManageTargetRole(role, user.Role) {
+			continue
+		}
+		if user.DeletedAt.Valid {
+			items[i].UserDeleted = true
+		} else {
+			items[i].UserEmail = strings.TrimSpace(user.Email)
+		}
+	}
+	return items
+}
+
 func GetAllLogs(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
+	includeUserInfo := c.Query("include_user_info") == "true" && canReadLogUserInfo(c)
+	if includeUserInfo {
+		c.Header("Cache-Control", "no-store")
+		// A negative GORM limit would otherwise load every user's profile.
+		if pageInfo.PageSize < 1 {
+			pageInfo.PageSize = common.ItemsPerPage
+		}
+	}
 	logs, total, err := model.GetAllLogs(logFilterFromQuery(c, true), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	if c.GetInt("role") < common.RoleRootUser {
+	role := c.GetInt("role")
+	if role < common.RoleRootUser {
 		model.FormatAdminLogs(logs)
 	} else {
 		model.FormatRootLogs(logs)
 	}
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(logs)
+	if includeUserInfo {
+		users, err := model.GetLogUserProfiles(c.Request.Context(), logs)
+		if err != nil {
+			common.SysError(common.LogText("failed to load log user profiles"))
+		} else if len(users) > 0 {
+			pageInfo.SetItems(adminLogItemsWithProfiles(logs, users, role))
+		}
+	}
 	common.ApiSuccess(c, pageInfo)
-	return
 }
 
 func GetUserLogs(c *gin.Context) {
@@ -181,23 +232,18 @@ func SearchUserLogs(c *gin.Context) {
 
 func GetLogByKey(c *gin.Context) {
 	tokenId := c.GetInt("token_id")
-	if tokenId == 0 {
+	userId := c.GetInt("id")
+	if tokenId <= 0 || userId <= 0 {
 		common.ApiErrorI18n(c, i18n.MsgTokenInvalid)
 		return
 	}
-	logs, err := model.GetLogByTokenId(tokenId)
+	logs, err := model.GetLogByTokenId(tokenId, userId)
 	if err != nil {
-		c.JSON(200, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+		common.SysError(common.LogText("failed to search user logs: %s", err.Error()))
+		common.ApiErrorT(c, "Failed to query logs")
 		return
 	}
-	c.JSON(200, gin.H{
-		"success": true,
-		"message": "",
-		"data":    logs,
-	})
+	common.ApiSuccess(c, logs)
 }
 
 func GetLogsStat(c *gin.Context) {
@@ -239,9 +285,9 @@ func GetLogsSelfStat(c *gin.Context) {
 	}
 	tokenName := c.Query("token_name")
 	modelName := c.Query("model_name")
-	channel, _ := strconv.Atoi(c.Query("channel"))
 	group := c.Query("group")
-	stat, err := model.SumUserUsedQuota(c.GetInt("id"), startTimestamp, endTimestamp, modelName, tokenName, channel, group)
+	// Personal views cannot filter on internal channel identifiers.
+	stat, err := model.SumUserUsedQuota(c.GetInt("id"), startTimestamp, endTimestamp, modelName, tokenName, 0, group)
 	if err != nil {
 		common.ApiError(c, err)
 		return
