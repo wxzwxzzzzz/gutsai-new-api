@@ -22,9 +22,12 @@ import { useTranslation } from 'react-i18next'
 
 import { SectionPageLayout } from '@/components/layout'
 import type { NavGroup } from '@/components/layout/types'
+import { Label } from '@/components/ui/label'
+import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { CacheStatsDialog } from '@/features/system-settings/general/channel-affinity/cache-stats-dialog'
 import { useSidebarConfig } from '@/hooks/use-sidebar-config'
+import { useUsageLogPreferencesStore } from '@/stores/usage-log-preferences-store'
 
 import { UserInfoDialog } from './components/dialogs/user-info-dialog'
 import {
@@ -71,7 +74,10 @@ function UsageLogsContent() {
     affinityDialogOpen,
     setAffinityDialogOpen,
   } = useUsageLogsContext()
-  const { canManageScope, viewScope, setViewScope } = useLogsViewScope()
+  const { canManageScope, viewScope, setViewScope, isAdminView } =
+    useLogsViewScope()
+  const enhanced = useUsageLogPreferencesStore((s) => s.enhanced)
+  const setEnhanced = useUsageLogPreferencesStore((s) => s.setEnhanced)
   const tabNavGroups = useMemo<NavGroup[]>(
     () => [
       {
@@ -129,6 +135,16 @@ function UsageLogsContent() {
           {t(pageMeta.titleKey)}
         </SectionPageLayout.Title>
         <SectionPageLayout.Actions>
+          {activeCategory === 'common' && (
+            <Label className='cursor-pointer text-sm font-normal'>
+              <Switch
+                size='sm'
+                checked={enhanced}
+                onCheckedChange={setEnhanced}
+              />
+              {t('Enhanced view')}
+            </Label>
+          )}
           {canManageScope && (
             <Tabs value={viewScope} onValueChange={handleViewScopeChange}>
               <TabsList>
@@ -159,13 +175,14 @@ function UsageLogsContent() {
       </SectionPageLayout>
 
       <UserInfoDialog
+        key={selectedUserId}
         userId={selectedUserId}
-        open={userInfoDialogOpen}
+        open={isAdminView && userInfoDialogOpen}
         onOpenChange={setUserInfoDialogOpen}
       />
 
       <CacheStatsDialog
-        open={affinityDialogOpen}
+        open={isAdminView && affinityDialogOpen}
         onOpenChange={setAffinityDialogOpen}
         target={
           affinityTarget

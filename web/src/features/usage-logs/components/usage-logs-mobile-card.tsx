@@ -44,6 +44,7 @@ const logTypeRowTint: Record<number, string> = {
 }
 
 interface UsageLogsMobileListProps<TData> {
+  enhanced?: boolean
   table: Table<TData>
   isLoading?: boolean
   emptyTitle?: string
@@ -237,6 +238,7 @@ function DrawingLogsCard<TData>({
 }
 
 export function UsageLogsMobileList<TData>({
+  enhanced,
   table,
   isLoading = false,
   emptyTitle,
@@ -302,6 +304,7 @@ export function UsageLogsMobileList<TData>({
           >
             {logCategory === 'common' && (
               <CommonLogMobileCard
+                enhanced={enhanced}
                 log={row.original as UsageLog}
                 cells={cells}
               />

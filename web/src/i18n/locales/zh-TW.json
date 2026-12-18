@@ -102,6 +102,7 @@
     "{{name}} failed: {{error}}": "{{name}} 執行失敗：{{error}}",
     "{{name}} stops processing requests, including on channels that added it.": "{{name}} 將停止處理請求，包括新增了它的渠道。",
     "{{name}}: {{reason}}": "{{name}}：{{reason}}",
+    "{{on}} of {{total}} on": "已開啟 {{on}}/{{total}}",
     "{{operation}} (ID: {{id}})": "{{operation}}（ID: {{id}}）",
     "{{percent}}% OFF": "優惠 {{percent}}%",
     "{{percent}}% used": "已用 {{percent}}%",
@@ -2399,6 +2400,7 @@
     "Endpoint:": "端點：",
     "Endpoints": "端點",
     "English": "英文",
+    "Enhanced view": "增強檢視",
     "Ensure Prefix": "確保前綴",
     "Ensure Suffix": "確保後綴",
     "Ensure the string has a specified prefix": "確保字串有指定前綴",
@@ -5026,6 +5028,7 @@
     "Plugin login failed: {{error}}": "外掛登入失敗：{{error}}",
     "Plugin metadata": "外掛元数据",
     "Plugin metadata contains an unknown field \"{{field}}\". If this plugin was downloaded from the official marketplace, it may require a newer version of new-api. Try updating new-api and installing the plugin again.": "外掛中繼資料包含未知欄位「{{field}}」。如果外掛來自官方市集，可能需要較新版本的 new-api。請嘗試更新 new-api 後重新安裝外掛。",
+    "Plugin routes": "外掛路由",
     "Plugin sandbox": "外掛沙盒",
     "Plugin saved, activation required": "外掛已儲存，待啟用",
     "Plugin setting updated": "外掛設定已更新",
@@ -5573,6 +5576,7 @@
     "Request success rate sampled over the last 24 hours": "最近 24 小時按時間桶採樣的請求成功率",
     "Request success rate; {{incidents}} incident buckets in the last 24 hours": "請求成功率；最近 24 小時 {{incidents}} 個異常桶",
     "Request timed out, please refresh and restart GitHub login": "請求逾時，請重新整理頁面後重新發起 GitHub 登入",
+    "Request type": "請求類型",
     "Request-based": "含請求條件",
     "Requested items": "請求項數",
     "Requested quota": "請求金額",
@@ -7816,8 +7820,6 @@
     "Zhipu": "智譜",
     "Zhipu GLM": "智譜GLM",
     "Zhipu V4": "智譜 V4",
-    "Zoom": "縮放",
-    "Plugin routes": "外掛路由",
-    "{{on}} of {{total}} on": "已開啟 {{on}}/{{total}}"
+    "Zoom": "縮放"
   }
 }

@@ -24,6 +24,7 @@ import { useTranslation } from 'react-i18next'
 import { GroupBadge } from '@/components/group-badge'
 import { StatusBadge, type StatusBadgeProps } from '@/components/status-badge'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
+import { Button } from '@/components/ui/button'
 import {
   Popover,
   PopoverContent,
@@ -66,6 +67,7 @@ import {
   renderAuditContent,
   renderLogContent,
 } from '../../lib/format'
+import { getGroupRatio } from '../../lib/usage-metadata'
 import {
   isDisplayableLogType,
   isTimingLogType,
@@ -79,6 +81,7 @@ import { ModelBadge } from '../model-badge'
 import { RequestPluginLogMarker } from '../request-plugin-record'
 import { TimingMetricsCell, StreamTpsCell } from '../timing-metrics-cell'
 import { useUsageLogsContext } from '../usage-logs-provider'
+import { enhanceLogColumns } from './enhanced-log-columns'
 
 interface DetailSegment {
   text: string
@@ -91,24 +94,6 @@ function formatRatioCompact(ratio: number | undefined): string {
   return ratio % 1 === 0
     ? String(ratio)
     : ratio.toFixed(4).replace(/\.?0+$/, '')
-}
-
-function getGroupRatio(other: LogOtherData | null): number | null {
-  const userGroupRatio = other?.user_group_ratio
-  if (
-    userGroupRatio != null &&
-    userGroupRatio !== -1 &&
-    Number.isFinite(userGroupRatio)
-  ) {
-    return userGroupRatio
-  }
-
-  const groupRatio = other?.group_ratio
-  if (groupRatio != null && groupRatio !== 1 && Number.isFinite(groupRatio)) {
-    return groupRatio
-  }
-
-  return null
 }
 
 function buildDetailSegments(
@@ -352,7 +337,8 @@ function buildTypeDetailSegments(
 export function useCommonLogsColumns(
   isAdmin: boolean,
   isRoot: boolean,
-  showBillingSource = false
+  showBillingSource = false,
+  enhanced = false
 ): ColumnDef<UsageLog>[] {
   const { t } = useTranslation()
   const currency = useSystemConfigStore((state) => state.config.currency)
@@ -566,11 +552,15 @@ export function useCommonLogsColumns(
             const log = row.original
 
             if (!log.username) return null
+            if (!sensitiveVisible) return <span>••••</span>
 
             return (
-              <button
+              <Button
                 type='button'
-                className='flex items-center gap-1.5 text-left'
+                disabled={log.user_deleted || !log.user_id}
+                variant='ghost'
+                aria-haspopup='dialog'
+                className='h-auto gap-1.5 px-0 text-left font-normal'
                 onClick={(e) => {
                   e.stopPropagation()
                   setSelectedUserId(log.user_id)
@@ -579,19 +569,10 @@ export function useCommonLogsColumns(
               >
                 <Avatar className='ring-border/60 size-6 ring-1 max-sm:hidden'>
                   <AvatarFallback
-                    className={cn(
-                      'text-[11px] font-semibold',
-                      !sensitiveVisible && 'bg-muted text-muted-foreground'
-                    )}
-                    style={
-                      sensitiveVisible
-                        ? getUserAvatarStyle(log.username)
-                        : undefined
-                    }
+                    className='text-[11px] font-semibold'
+                    style={getUserAvatarStyle(log.username)}
                   >
-                    {sensitiveVisible
-                      ? getUserAvatarFallback(log.username)
-                      : '•'}
+                    {getUserAvatarFallback(log.username)}
                   </AvatarFallback>
                 </Avatar>
                 <TooltipProvider delay={300}>
@@ -601,14 +582,14 @@ export function useCommonLogsColumns(
                         <span className='text-muted-foreground max-w-[100px] truncate text-sm hover:underline' />
                       }
                     >
-                      {sensitiveVisible ? log.username : '••••'}
+                      {log.username}
                     </TooltipTrigger>
-                    {sensitiveVisible && log.username.length > 12 && (
+                    {log.username.length > 12 && (
                       <TooltipContent side='top'>{log.username}</TooltipContent>
                     )}
                   </Tooltip>
                 </TooltipProvider>
-              </button>
+              </Button>
             )
           },
         }
@@ -628,8 +609,8 @@ export function useCommonLogsColumns(
 
         const other = parseLogOther(log.other)
         const displayName = sensitiveVisible ? tokenName : '••••'
-        let group = log.group
-        if (!group) group = other?.group || ''
+        const group =
+          log.group || (typeof other?.group === 'string' ? other.group : '')
         const groupRatio = getGroupRatio(other)
 
         return (
@@ -640,6 +621,7 @@ export function useCommonLogsColumns(
                   <StatusBadge
                     label={displayName}
                     icon={KeyRound}
+                    copyable={sensitiveVisible}
                     copyText={sensitiveVisible ? log.token_name : undefined}
                     size='sm'
                     showDot={false}
@@ -653,7 +635,7 @@ export function useCommonLogsColumns(
                 )}
               </Tooltip>
             </TooltipProvider>
-            {(group || groupRatio != null) && (
+            {!enhanced && (group || groupRatio != null) && (
               <span className='block max-w-full truncate text-xs leading-none'>
                 {group ? (
                   <GroupBadge
@@ -904,8 +886,8 @@ export function useCommonLogsColumns(
       }
     )
 
-    return columns
+    return enhanced ? enhanceLogColumns(columns, isAdmin, t) : columns
     // Log formatters read currency settings from the store.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [t, isAdmin, isRoot, showBillingSource, currency])
+  }, [t, isAdmin, isRoot, showBillingSource, enhanced, currency])
 }

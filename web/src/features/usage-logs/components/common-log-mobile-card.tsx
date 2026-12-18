@@ -33,6 +33,7 @@ import { formatLogQuota, formatTimestampToDate } from '@/lib/format'
 
 import type { UsageLog } from '../data/schema'
 import { formatModelName, logTokenName, parseLogOther } from '../lib/format'
+import { getGroupRatio } from '../lib/usage-metadata'
 import {
   getLogTypeConfig,
   isDisplayableLogType,
@@ -42,7 +43,17 @@ import { ModelBadge, ResponseModelDetails } from './model-badge'
 import { StreamTpsCell, TimingMetricsCell } from './timing-metrics-cell'
 import { useUsageLogsContext } from './usage-logs-provider'
 
+type ExtraField =
+  | 'username'
+  | 'reasoning_effort'
+  | 'request_path'
+  | 'billing_mode'
+  | 'ip'
+  | 'request_id'
+  | 'upstream_request_id'
+  | 'user_agent'
 type FieldName =
+  | ExtraField
   | 'model'
   | 'cost'
   | 'user'
@@ -59,6 +70,7 @@ type LogField = {
 
 /** Mobile summaries use tappable fields; desktop tooltip cells cannot reveal full text on touch. */
 export function CommonLogMobileCard<TData>(props: {
+  enhanced?: boolean
   log: UsageLog
   cells: Map<string, Cell<TData, unknown>>
 }) {
@@ -71,12 +83,30 @@ export function CommonLogMobileCard<TData>(props: {
   const timing = isTimingLogType(log.type)
   const model = formatModelName(log)
   const config = getLogTypeConfig(log.type)
-  const group = log.group || other?.group || ''
-  const groupRatio =
-    other?.user_group_ratio != null && other.user_group_ratio !== -1
-      ? other.user_group_ratio
-      : other?.group_ratio
+  const group =
+    log.group || (typeof other?.group === 'string' ? other.group : '')
+  const groupRatio = getGroupRatio(other)
+  const user = props.cells.get('user')?.getValue<string>() ?? ''
+  function extra(id: ExtraField, sensitive = true): LogField {
+    const cell = props.cells.get(id)
+    const value = cell?.getValue<string>()
+    const label = cell?.column.columnDef.header
+    return {
+      label: typeof label === 'string' ? label : '',
+      value: typeof value === 'string' ? value : '',
+      visible: typeof value === 'string' && !!value,
+      sensitive,
+    }
+  }
   const fields: Record<FieldName, LogField> = {
+    username: extra('username'),
+    reasoning_effort: extra('reasoning_effort', false),
+    request_path: extra('request_path'),
+    billing_mode: extra('billing_mode', false),
+    ip: extra('ip'),
+    request_id: extra('request_id'),
+    upstream_request_id: extra('upstream_request_id'),
+    user_agent: extra('user_agent'),
     model: {
       label: t('Model'),
       value: model.name,
@@ -94,8 +124,8 @@ export function CommonLogMobileCard<TData>(props: {
     },
     user: {
       label: t('User'),
-      value: log.username,
-      visible: props.cells.has('user') && !!log.username,
+      value: user,
+      visible: !!user,
       sensitive: true,
     },
     channel: {
@@ -105,7 +135,7 @@ export function CommonLogMobileCard<TData>(props: {
       sensitive: true,
     },
     token: {
-      label: t('Token'),
+      label: props.enhanced ? t('API Key') : t('Token'),
       value: logTokenName(log, t),
       visible: displayable && props.cells.has('token_name') && !!log.token_name,
       sensitive: true,
@@ -113,7 +143,10 @@ export function CommonLogMobileCard<TData>(props: {
     group: {
       label: t('Group'),
       value: group,
-      visible: displayable && props.cells.has('token_name') && !!group,
+      visible:
+        displayable &&
+        props.cells.has(props.enhanced ? 'group' : 'token_name') &&
+        !!group,
       sensitive: true,
     },
   }
@@ -122,7 +155,20 @@ export function CommonLogMobileCard<TData>(props: {
     selected?.visible && (!selected.sensitive || context.sensitiveVisible)
       ? selected
       : undefined
-  const metadata: FieldName[] = ['user', 'channel', 'token', 'group']
+  const metadata: FieldName[] = [
+    'user',
+    'username',
+    'channel',
+    'token',
+    'group',
+    'reasoning_effort',
+    'request_path',
+    'billing_mode',
+    'ip',
+    'request_id',
+    'upstream_request_id',
+    'user_agent',
+  ]
   const visibleMetadata = metadata.filter((id) => fields[id].visible)
   const costCell = props.cells.get('quota')
   const contentCell = props.cells.get('content')
@@ -262,7 +308,7 @@ export function CommonLogMobileCard<TData>(props: {
                     field.label
                   )}
                 </span>
-                {context.sensitiveVisible ? (
+                {!field.sensitive || context.sensitiveVisible ? (
                   <Button
                     variant='ghost'
                     aria-label={`${field.label}: ${field.value}`}
@@ -281,7 +327,8 @@ export function CommonLogMobileCard<TData>(props: {
           {groupRatio != null &&
             groupRatio !== 1 &&
             Number.isFinite(groupRatio) &&
-            props.cells.has('token_name') && (
+            fields.group.visible &&
+            context.sensitiveVisible && (
               <div className='text-muted-foreground col-span-2 [overflow-wrap:anywhere]'>
                 {t('Group Ratio')}: {groupRatio}×
               </div>
@@ -373,19 +420,21 @@ export function CommonLogMobileCard<TData>(props: {
                 )}
               </div>
             )}
-            {selectedField === 'user' && (
-              <Button
-                variant='outline'
-                className='min-h-11'
-                onClick={() => {
-                  setSelectedField(null)
-                  context.setSelectedUserId(log.user_id)
-                  context.setUserInfoDialogOpen(true)
-                }}
-              >
-                {t('User Information')}
-              </Button>
-            )}
+            {selectedField === 'user' &&
+              log.user_id > 0 &&
+              !log.user_deleted && (
+                <Button
+                  variant='outline'
+                  className='min-h-11'
+                  onClick={() => {
+                    setSelectedField(null)
+                    context.setSelectedUserId(log.user_id)
+                    context.setUserInfoDialogOpen(true)
+                  }}
+                >
+                  {t('User Information')}
+                </Button>
+              )}
           </div>
         )}
       </Dialog>

@@ -196,7 +196,7 @@ export function buildApiParams(config: {
     ...(searchParams.requestId
       ? { request_id: String(searchParams.requestId) }
       : {}),
-    ...(searchParams.upstreamRequestId
+    ...(isAdmin && searchParams.upstreamRequestId
       ? { upstream_request_id: String(searchParams.upstreamRequestId) }
       : {}),
     ...buildTimeRangeParams(searchParams, false),
@@ -254,7 +254,10 @@ export async function fetchLogsByCategory(
       columnFilters,
       isAdmin,
     })
-    return isAdmin ? await getAllLogs(params) : await getUserLogs(params)
+    if (!isAdmin) return getUserLogs(params)
+    return getAllLogs(
+      config.includeUserInfo ? { ...params, include_user_info: true } : params
+    )
   }
 
   // For drawing and task logs

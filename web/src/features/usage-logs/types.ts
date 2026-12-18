@@ -592,6 +592,7 @@ export interface GetTaskLogsParams {
  * Configuration for fetching logs by category
  */
 export interface FetchLogsConfig {
+  includeUserInfo?: boolean
   logCategory: LogCategory
   isAdmin: boolean
   page: number

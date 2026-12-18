@@ -36,6 +36,7 @@ import { useTableUrlState } from '@/hooks/use-table-url-state'
 import { createServerError } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
+import { useUsageLogPreferencesStore } from '@/stores/usage-log-preferences-store'
 
 import {
   DEFAULT_LOGS_DATA,
@@ -65,9 +66,10 @@ const quotaSaturationRowTint = 'bg-amber-50/60 dark:bg-amber-950/25'
 
 function getColumnVisibilityStorageKey(
   logCategory: LogCategory,
-  viewAccess: LogsViewAccess
+  viewAccess: LogsViewAccess,
+  enhanced: boolean
 ): string {
-  return `usage-logs:${logCategory}:${viewAccess}:column-visibility`
+  return `usage-logs:${logCategory}:${viewAccess}:${enhanced ? 'enhanced:' : ''}column-visibility`
 }
 
 function deserializeLogTypeFilter(value: unknown): unknown[] {
@@ -95,6 +97,9 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     isRootView: isRoot,
     viewAccess,
   } = useLogsViewScope()
+  const enhanced =
+    useUsageLogPreferencesStore((s) => s.enhanced) && logCategory === 'common'
+  const includeUserInfo = enhanced && isAdmin
   const isMobile = useMediaQuery('(max-width: 640px)')
   const searchParams = route.useSearch()
   const userId = useAuthStore((state) => state.auth.user?.id)
@@ -165,6 +170,8 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       'logs',
       logCategory,
       viewAccess,
+      userId,
+      includeUserInfo,
       pagination.pageIndex + 1,
       pagination.pageSize,
       columnFilters,
@@ -175,6 +182,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       const result = await fetchLogsByCategory({
         logCategory,
         isAdmin,
+        includeUserInfo,
         page: pagination.pageIndex + 1,
         pageSize: pagination.pageSize,
         searchParams,
@@ -190,7 +198,9 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     placeholderData: (previousData, previousQuery) => {
       if (
         previousQuery?.queryKey[1] === logCategory &&
-        previousQuery.queryKey[2] === viewAccess
+        previousQuery.queryKey[2] === viewAccess &&
+        previousQuery.queryKey[3] === userId &&
+        previousQuery.queryKey[4] === includeUserInfo
       ) {
         return previousData
       }
@@ -203,7 +213,8 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     logCategory,
     isAdmin,
     isRoot,
-    showBillingSource
+    showBillingSource,
+    enhanced
   )
   const isLoadingData = isLoading || (isFetching && !data)
 
@@ -213,8 +224,17 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     columnFilters,
     columnVisibilityStorageKey: getColumnVisibilityStorageKey(
       logCategory,
-      viewAccess
+      viewAccess,
+      enhanced
     ),
+    initialColumnVisibility: enhanced
+      ? {
+          ip: false,
+          request_id: !isAdmin,
+          upstream_request_id: false,
+          user_agent: false,
+        }
+      : undefined,
     pagination,
     enableRowSelection: false,
     onPaginationChange,
@@ -239,12 +259,15 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
         'No usage logs available. Logs will appear here once API calls are made.'
       )}
       skeletonKeyPrefix='usage-log-skeleton'
-      applyHeaderSize
+      applyHeaderSize={!enhanced}
       tableClassName={cn(
+        enhanced &&
+          '[&_td]:px-1.5 [&_th]:px-1.5 [&_td[data-column-id=content]>button]:max-w-28',
         '[&_[data-slot=table]]:text-[13px] [&_[data-slot=table]_td]:text-[13px] [&_[data-slot=table]_td_*]:text-[13px] [&_[data-slot=table]_th]:text-[13px] [&_[data-slot=table]_th_*]:text-[13px]'
       )}
       mobile={
         <UsageLogsMobileList
+          enhanced={enhanced}
           table={table}
           isLoading={isLoadingData}
           logCategory={logCategory}

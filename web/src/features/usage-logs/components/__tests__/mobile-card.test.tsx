@@ -56,12 +56,18 @@ const log = usageLogSchema.parse({
 })
 
 function Fixture(props: {
+  enhanced?: boolean
   admin?: boolean
   visibility?: VisibilityState
   logs?: UsageLog[]
   loading?: boolean
 }) {
-  const columns = useCommonLogsColumns(props.admin ?? true, false)
+  const columns = useCommonLogsColumns(
+    props.admin ?? true,
+    false,
+    false,
+    props.enhanced
+  )
   const context = useUsageLogsContext()
   const table = useReactTable({
     data: props.logs ?? [log],
@@ -75,6 +81,7 @@ function Fixture(props: {
         Hide sensitive data
       </button>
       <UsageLogsMobileList
+        enhanced={props.enhanced}
         table={table}
         logCategory='common'
         isLoading={props.loading}
@@ -336,4 +343,74 @@ it('shows loading placeholders without displaying stale log fields', () => {
   expect(
     screen.queryByRole('button', { name: /^Model:/ })
   ).not.toBeInTheDocument()
+})
+
+it('enhanced mobile keeps the group independent of the key, and opens the full request ID without exposing admin metadata', async () => {
+  const user = userEvent.setup()
+  renderLogs({
+    enhanced: true,
+    admin: false,
+    visibility: { token_name: false },
+    logs: [
+      {
+        ...log,
+        user_email: 'sample@example.com',
+        upstream_request_id: 'provider-request',
+        request_id: longName,
+        other: JSON.stringify({
+          request_path: '/v1/responses?key=hidden',
+          reasoning_effort: 'medium',
+          model_ratio: 1,
+          user_group_ratio: 0.5,
+          group_ratio: 2,
+        }),
+      },
+    ],
+  })
+  expect(screen.getByText('enterprise-production')).toBeVisible()
+  expect(screen.getByText('Group Ratio: 0.5×')).toBeVisible()
+  expect(screen.getByText('medium')).toBeVisible()
+  expect(screen.getByText('/v1/responses')).toBeVisible()
+  expect(screen.getByText('Token-based')).toBeVisible()
+  for (const text of [
+    log.token_name,
+    log.username,
+    'provider-request',
+    'sample@example.com',
+  ]) {
+    expect(screen.queryByText(text)).not.toBeInTheDocument()
+  }
+  const button = screen.getByRole('button', { name: `Request ID: ${longName}` })
+  await user.click(button)
+  const dialog = await screen.findByRole('dialog', { name: 'Request ID' })
+  expect(within(dialog).getByText(longName)).toBeVisible()
+  await user.keyboard('{Escape}')
+  await waitFor(() => expect(button).toHaveFocus())
+})
+
+it('enhanced mobile masks admin identities, IP and group details without masking the recorded billing unit', async () => {
+  const user = userEvent.setup()
+  renderLogs({
+    enhanced: true,
+    logs: [
+      {
+        ...log,
+        user_email: 'sample@example.com',
+        ip: '192.0.2.1',
+        other: JSON.stringify({ group_ratio: 0.2, billing_unit: 'request' }),
+      },
+    ],
+  })
+  expect(
+    screen.getByRole('button', { name: 'User: sample@example.com #2' })
+  ).toBeVisible()
+  expect(
+    screen.getByRole('button', { name: `Username: ${log.username}` })
+  ).toBeVisible()
+  await user.click(screen.getByRole('button', { name: 'Hide sensitive data' }))
+  expect(
+    screen.queryByRole('button', { name: /^(User|Username|Group|IP|API Key):/ })
+  ).not.toBeInTheDocument()
+  expect(screen.queryByText('Group Ratio: 0.2×')).not.toBeInTheDocument()
+  expect(screen.getByText('Per Request')).toBeVisible()
 })

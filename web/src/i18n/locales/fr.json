@@ -102,6 +102,7 @@
     "{{name}} failed: {{error}}": "Échec de {{name}} : {{error}}",
     "{{name}} stops processing requests, including on channels that added it.": "{{name}} cesse de traiter les requêtes, y compris sur les canaux qui l'ont ajoutée.",
     "{{name}}: {{reason}}": "{{name}} : {{reason}}",
+    "{{on}} of {{total}} on": "{{on}} sur {{total}} activées",
     "{{operation}} (ID: {{id}})": "{{operation}} (ID : {{id}})",
     "{{percent}}% OFF": "-{{percent}} %",
     "{{percent}}% used": "{{percent}} % utilisé",
@@ -2399,6 +2400,7 @@
     "Endpoint:": "Point de terminaison :",
     "Endpoints": "Points de terminaison",
     "English": "Anglais",
+    "Enhanced view": "Vue enrichie",
     "Ensure Prefix": "Garantir le préfixe",
     "Ensure Suffix": "Garantir le suffixe",
     "Ensure the string has a specified prefix": "S'assurer que la chaîne a un préfixe spécifié",
@@ -5026,6 +5028,7 @@
     "Plugin login failed: {{error}}": "La connexion via le plugin a échoué : {{error}}",
     "Plugin metadata": "Métadonnées du plugin",
     "Plugin metadata contains an unknown field \"{{field}}\". If this plugin was downloaded from the official marketplace, it may require a newer version of new-api. Try updating new-api and installing the plugin again.": "Les métadonnées du plugin contiennent un champ inconnu « {{field}} ». Si ce plugin provient de la marketplace officielle, il peut nécessiter une version plus récente de new-api. Mettez à jour new-api puis réinstallez le plugin.",
+    "Plugin routes": "Routes du plugin",
     "Plugin sandbox": "Bac à sable du plugin",
     "Plugin saved, activation required": "Plugin enregistré, activation requise",
     "Plugin setting updated": "Paramètre des plugins mis à jour",
@@ -5573,6 +5576,7 @@
     "Request success rate sampled over the last 24 hours": "Taux de réussite des requêtes échantillonné sur les dernières 24 heures",
     "Request success rate; {{incidents}} incident buckets in the last 24 hours": "Taux de réussite des requêtes ; {{incidents}} créneaux avec incident sur les dernières 24 heures",
     "Request timed out, please refresh and restart GitHub login": "Délai dépassé, veuillez actualiser la page puis relancer la connexion GitHub",
+    "Request type": "Type de requête",
     "Request-based": "Selon la requête",
     "Requested items": "Éléments demandés",
     "Requested quota": "Montant demandé",
@@ -7816,8 +7820,6 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom",
-    "Plugin routes": "Routes du plugin",
-    "{{on}} of {{total}} on": "{{on}} sur {{total}} activées"
+    "Zoom": "Zoom"
   }
 }

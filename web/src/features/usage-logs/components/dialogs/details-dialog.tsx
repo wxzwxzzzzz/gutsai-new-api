@@ -91,6 +91,7 @@ import {
   renderLogContent,
 } from '../../lib/format'
 import { buildQuotaAuditOperation } from '../../lib/quota-audit-operation'
+import { logEndpoint } from '../../lib/usage-metadata'
 import {
   getLogTypeConfig,
   isPerCallBilling,
@@ -671,17 +672,20 @@ export function DetailsDialog(props: DetailsDialogProps) {
     conversionChain.length <= 1
       ? t('Native format')
       : conversionChain.join(' -> ')
+  const requestPath = logEndpoint(other?.request_path)
   const showConversion =
     props.isAdmin &&
     props.log.type !== 6 &&
-    (other?.request_path || conversionChain.length > 0)
+    (requestPath || conversionChain.length > 0)
 
   const useChannel = other?.admin_info?.use_channel
   const channelChain =
     useChannel && useChannel.length > 0 ? useChannel.join(' → ') : undefined
-  const reasoningEffortVariant = getReasoningEffortVariant(
-    other?.reasoning_effort
-  )
+  const effort =
+    typeof other?.reasoning_effort === 'string'
+      ? other.reasoning_effort.trim()
+      : ''
+  const reasoningEffortVariant = getReasoningEffortVariant(effort)
 
   return (
     <Dialog
@@ -720,7 +724,7 @@ export function DetailsDialog(props: DetailsDialogProps) {
               mono
             />
           )}
-          {props.log.upstream_request_id && (
+          {props.isAdmin && props.log.upstream_request_id && (
             <DetailRow
               label={t('Upstream Request ID')}
               value={props.log.upstream_request_id}
@@ -835,12 +839,8 @@ export function DetailsDialog(props: DetailsDialogProps) {
                 )}
               </Button>
               <div className='min-w-0 space-y-1 pr-6'>
-                {other?.request_path && (
-                  <DetailRow
-                    label={t('Path')}
-                    value={other.request_path}
-                    mono
-                  />
+                {requestPath && (
+                  <DetailRow label={t('Path')} value={requestPath} mono />
                 )}
                 <div className='flex min-w-0 items-center gap-1.5 text-xs'>
                   <Route
@@ -1175,12 +1175,12 @@ export function DetailsDialog(props: DetailsDialogProps) {
         )}
 
         {/* Reasoning effort */}
-        {other?.reasoning_effort && (
+        {effort && (
           <DetailRow
             label={t('Reasoning Effort')}
             value={
               <StatusBadge
-                label={other.reasoning_effort}
+                label={effort}
                 variant={reasoningEffortVariant}
                 size='sm'
                 copyable={false}
