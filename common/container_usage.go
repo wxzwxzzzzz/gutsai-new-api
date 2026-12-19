@@ -76,29 +76,47 @@ func (u *containerUsage) cpuSaturation(now time.Time) (float64, bool) {
 // 或 memory.stat 缺少非活跃缓存字段。宁可回退旧口径，也不把含缓存的用量当作压力。
 func (u *containerUsage) memoryUsage() (float64, bool) {
 	limit, workingSet, ok := u.memoryWorkingSet()
-	if !ok {
+	if !ok || limit == 0 {
 		return 0, false
 	}
 	return float64(workingSet) / float64(limit) * 100, true
 }
 
+// A zero limit with ok=true means no memory controller/limit. Do not treat a
+// failed read of a bounded cgroup as permission to use all of the host's RAM.
 func (u *containerUsage) memoryWorkingSet() (uint64, uint64, bool) {
 	usagePath := filepath.Join(u.cgroupRoot, "memory.current")
 	limitPath := filepath.Join(u.cgroupRoot, "memory.max")
 	statPath := filepath.Join(u.cgroupRoot, "memory.stat")
 	inactiveFileKey := "inactive_file"
-	if _, err := os.Stat(usagePath); err != nil {
+	raw, err := os.ReadFile(limitPath)
+	if os.IsNotExist(err) {
+		if _, statErr := os.Stat(usagePath); !os.IsNotExist(statErr) {
+			return 0, 0, false // v2 accounting exists, but the quota is unreadable.
+		}
 		v1Dir := filepath.Join(u.cgroupRoot, "memory")
 		usagePath = filepath.Join(v1Dir, "memory.usage_in_bytes")
 		limitPath = filepath.Join(v1Dir, "memory.limit_in_bytes")
 		statPath = filepath.Join(v1Dir, "memory.stat")
 		inactiveFileKey = "total_inactive_file"
+		raw, err = os.ReadFile(limitPath)
 	}
-
-	// cgroup v2 未限制时 memory.max 为 "max"，解析失败即视为不可用。
-	limit, ok := readCgroupUint(limitPath)
-	if !ok || limit == 0 || limit >= unlimitedMemoryBytes {
+	if os.IsNotExist(err) {
+		_, statErr := os.Stat(usagePath)
+		return 0, 0, os.IsNotExist(statErr)
+	}
+	if err == nil && strings.TrimSpace(string(raw)) == "max" {
+		return 0, 0, true
+	}
+	if err != nil {
 		return 0, 0, false
+	}
+	limit, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil || limit == 0 {
+		return 0, 0, false
+	}
+	if limit >= unlimitedMemoryBytes {
+		return 0, 0, true
 	}
 	usage, ok := readCgroupUint(usagePath)
 	if !ok {

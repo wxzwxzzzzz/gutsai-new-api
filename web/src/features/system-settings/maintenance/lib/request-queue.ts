@@ -42,6 +42,13 @@ export const requestQueueSnapshot = z.object({
     timed_out: z.number(),
     average_wait_ms: z.number(),
     available_mib: z.number(),
+    // Older servers only report the smaller headroom. Never label that
+    // value as host RAM or assume an absent cap means zero.
+    host_available_mib: z.number().optional(),
+    container_available_mib: z.number().optional(),
+    effective_total: z.number().optional(),
+    effective_heavy: z.number().optional(),
+    body_budget_mib: z.number().optional(),
     effective_limit: z.number(),
     normal: z.number(),
     medium: z.number(),

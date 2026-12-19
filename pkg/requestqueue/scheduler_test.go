@@ -256,40 +256,43 @@ func TestSchedulerReconfigurationAndSnapshots(t *testing.T) {
 func TestSchedulerMemoryGuard(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := schedulerConfig()
-		cfg.MaxConcurrent, cfg.MemoryGuard = 4, true
+		cfg.MaxConcurrent, cfg.MemoryGuard = 8, true
 		s := New(cfg)
 		assert.Equal(t, -1, s.Stats().AvailableMiB)
 		assert.Equal(t, 1, s.Stats().EffectiveLimit)
-		for _, step := range []struct{ mib, limit int }{
-			{3072, 3}, {3071, 2}, {3199, 2}, {3200, 3}, {2047, 1},
-			{2048, 1}, {2176, 2}, {1023, 0}, {1151, 0}, {1152, 1}, {-1, 1},
-		} {
-			s.SetAvailableMiB(step.mib)
-			assert.Equal(t, step.mib, s.Stats().AvailableMiB)
-			assert.Equal(t, step.limit, s.Stats().EffectiveLimit, "mib=%d", step.mib)
+		// Independent headrooms: a healthy host must not use its 1 GiB
+		// threshold against the gateway's much smaller cgroup.
+		for _, tc := range []struct{ used, large int }{{300, 3}, {512, 2}, {513, 2}, {640, 2}} {
+			s.SetMemory(common.QueueMemory{HostMiB: 4096, LimitMiB: 1536, ContainerMiB: 1536 - tc.used})
+			st := s.Stats()
+			assert.Equal(t, 4096, st.HostAvailableMiB)
+			assert.Equal(t, 1536-tc.used, st.ContainerAvailableMiB)
+			assert.Equal(t, tc.large, st.EffectiveLimit)
 		}
-		cfg.MaxConcurrent = 2
-		s.Configure(cfg)
-		s.SetAvailableMiB(4096)
-		assert.Equal(t, 2, s.Stats().EffectiveLimit)
-		a := admitNow(t, s, 1, "large", 64<<20)
-		b := admitNow(t, s, 2, "unknown", -1)
-		s.SetAvailableMiB(900)
-		assert.Equal(t, 2, s.Stats().Active)
+		a := admitNow(t, s, 1, "large", 72<<20)
+		b := admitNow(t, s, 2, "large", 72<<20)
+		s.SetMemory(common.QueueMemory{HostMiB: 900, LimitMiB: 1536, ContainerMiB: 1300})
+		assert.Equal(t, 2, s.Stats().Active, "downshift must not terminate streams")
+		assert.Zero(t, s.Stats().EffectiveLimit)
 		c := submitWithLimit(t.Context(), s, 3, 32, "unknown", -1)
-		d := submitWithLimit(t.Context(), s, 4, 32, "large", 128<<20)
+		d := submitWithLimit(t.Context(), s, 4, 32, "large", 114<<20)
 		a.Release()
 		b.Release()
 		admitNow(t, s, 5, "medium", 12<<20).Release()
 		admitNow(t, s, 5, "normal", 50).Release()
-		s.SetAvailableMiB(1024)
+		// A failed read and a transient good sample must not open a paused lane.
+		s.SetMemory(common.QueueMemory{HostMiB: -1})
+		s.SetMemory(common.QueueMemory{HostMiB: 4096})
 		synctest.Wait()
 		assert.Equal(t, 2, s.Stats().Waiting)
-		s.SetAvailableMiB(1152)
+		s.SetMemory(common.QueueMemory{HostMiB: 4096})
 		r := <-c
 		require.NoError(t, r.err)
-		assert.Equal(t, 1, s.Stats().Waiting)
-		s.SetAvailableMiB(4096)
+		require.Equal(t, 1, s.Stats().Waiting)
+		s.SetMemory(common.QueueMemory{HostMiB: 4096})
+		synctest.Wait()
+		assert.Equal(t, 1, s.Stats().Waiting, "the shared byte budget is still recovering")
+		s.SetMemory(common.QueueMemory{HostMiB: 4096})
 		r2 := <-d
 		require.NoError(t, r2.err)
 		r.p.Release()
@@ -298,12 +301,167 @@ func TestSchedulerMemoryGuard(t *testing.T) {
 	})
 }
 
+func TestSchedulerCombinedReservationsAndNormalProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := schedulerConfig()
+		cfg.MaxConcurrent, cfg.MemoryGuard = 8, true
+		s := New(cfg)
+		s.SetMemory(common.QueueMemory{HostMiB: 4096, LimitMiB: 1536, ContainerMiB: 1236})
+		// The declared bodies fit the old 512 MiB lane and three slots,
+		// but not the shared budget for a 1.5 GiB gateway at this load.
+		a := admitNow(t, s, 1, "large", 75303158)
+		b := admitNow(t, s, 2, "large", 119603708)
+		c := submitWithLimit(t.Context(), s, 3, 32, "large", 75307352)
+		medium := submit(t.Context(), s, 4, "medium", 63<<20)
+		require.Equal(t, 2, s.Stats().Waiting)
+		admitNow(t, s, 5, "normal", 1<<20).Release()
+		b.Release()
+		for _, pending := range []<-chan acquisition{c, medium} {
+			r := <-pending
+			require.NoError(t, r.err)
+			assert.Positive(t, r.p.Wait)
+			r.p.Release()
+		}
+		a.Release()
+		// A larger gateway can take the same mix, but remains subject to
+		// the independent host budget.
+		s = New(cfg)
+		s.SetMemory(common.QueueMemory{HostMiB: 4096, LimitMiB: 3072, ContainerMiB: 2450})
+		a = admitNow(t, s, 1, "large", 75303158)
+		b = admitNow(t, s, 2, "large", 119603708)
+		third := admitNow(t, s, 3, "large", 75307352)
+		assert.Equal(t, 3, s.Stats().Large)
+		third.Release()
+		b.Release()
+		a.Release()
+	})
+}
+
+func TestSchedulerNormalReservationAndHardPressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := schedulerConfig()
+		cfg.MaxConcurrent, cfg.MemoryGuard, cfg.MaxWaiting = 3, true, 2
+		s := New(cfg)
+		s.SetMemory(common.QueueMemory{HostMiB: 4096})
+		big := admitNow(t, s, 1, "unknown", -1)
+		mid := admitNow(t, s, 2, "medium", 32<<20)
+		other := submitWithLimit(t.Context(), s, 3, 32, "medium", 16<<20)
+		require.Equal(t, 1, s.Stats().Waiting)
+		_, err := s.Acquire(t.Context(), 4, "large", 64<<20)
+		require.ErrorIs(t, err, ErrFull)
+		ordinary := admitNow(t, s, 4, "normal", 1024)
+		next := submit(t.Context(), s, 5, "normal", 1000)
+		assert.Equal(t, 2, s.Stats().Waiting)
+		s.SetMemory(common.QueueMemory{HostMiB: 4096, LimitMiB: 1536, ContainerMiB: 50})
+		assert.Zero(t, s.Stats().EffectiveTotal)
+		big.Release()
+		mid.Release()
+		ordinary.Release()
+		s.SetMemory(common.QueueMemory{HostMiB: 4096, LimitMiB: -1})
+		synctest.Wait()
+		require.Equal(t, 2, s.Stats().Waiting)
+		// Recover ordinary requests first. Capacity never exceeds the
+		// administrator's maximum and cannot be raised by a personal override.
+		s.SetMemory(common.QueueMemory{HostMiB: 4096, LimitMiB: 1536, ContainerMiB: 150})
+		s.SetMemory(common.QueueMemory{HostMiB: 4096, LimitMiB: 1536, ContainerMiB: 150})
+		r := <-next
+		require.NoError(t, r.err)
+		assert.Equal(t, 1, s.Stats().Active)
+		assert.Equal(t, 1, s.Stats().Waiting)
+		r.p.Release()
+		s.SetMemory(common.QueueMemory{HostMiB: 4096})
+		s.SetMemory(common.QueueMemory{HostMiB: 4096})
+		r = <-other
+		require.NoError(t, r.err)
+		r.p.Release()
+		assert.Zero(t, s.Stats().Active)
+	})
+}
+
+func TestSchedulerDecodedSizeReturnsOnlyExcessReservation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := schedulerConfig()
+		cfg.MaxConcurrent, cfg.MemoryGuard = 2, true
+		s := New(cfg)
+		s.SetMemory(common.QueueMemory{HostMiB: 4096, LimitMiB: 1536, ContainerMiB: 900})
+		first := admitNow(t, s, 1, "unknown", 128<<20)
+		own := submit(t.Context(), s, 1, "normal", 1)
+		large := submit(t.Context(), s, 2, "large", 100<<20)
+		require.Equal(t, 2, s.Stats().Waiting)
+		first.ConfirmDecodedSize(1024, cfg)
+		r := <-large
+		require.NoError(t, r.err)
+		st := s.Stats()
+		assert.Equal(t, 2, st.Active)
+		assert.Equal(t, 1, st.Normal)
+		assert.Equal(t, 1, st.Large)
+		assert.Zero(t, st.Unknown)
+		assert.EqualValues(t, 2, st.Admitted, "resizing is not a new admission")
+		r.p.Release()
+		synctest.Wait()
+		assert.Empty(t, own, "the original user's slot stays held through streaming")
+		first.Release()
+		first.ConfirmDecodedSize(0, cfg)
+		r = <-own
+		require.NoError(t, r.err)
+		r.p.Release()
+		assert.Zero(t, s.Stats().Active)
+		assert.Zero(t, s.Stats().Normal)
+	})
+}
+
+func TestSchedulerDecodedSizeRespectsMediumBudget(t *testing.T) {
+	cfg := schedulerConfig()
+	cfg.MaxConcurrent, cfg.MemoryGuard, cfg.LargeMiB = 5, true, 256
+	s := New(cfg)
+	s.SetMemory(common.QueueMemory{HostMiB: 8192})
+	active := admitNow(t, s, 1, "medium", 240<<20)
+	large := admitNow(t, s, 2, "unknown", 128<<20)
+	large.ConfirmDecodedSize(32<<20, cfg)
+	assert.Equal(t, 1, s.Stats().Medium, "do not overflow the medium lane")
+	assert.Equal(t, 1, s.Stats().Unknown)
+	active.Release()
+	other := admitNow(t, s, 3, "unknown", 128<<20)
+	other.ConfirmDecodedSize(32<<20, cfg)
+	assert.Equal(t, 1, s.Stats().Medium)
+	assert.Equal(t, 1, s.Stats().Unknown)
+	other.Release()
+	large.Release()
+	assert.Zero(t, s.Stats().Active)
+}
+
+func TestSchedulerStaleAndMissingSamples(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := schedulerConfig()
+		cfg.MaxConcurrent, cfg.MemoryGuard = 8, true
+		s := New(cfg)
+		s.SetMemory(common.QueueMemory{HostMiB: 4096})
+		assert.Equal(t, 4, s.Stats().EffectiveLimit)
+		<-time.After(4 * time.Second)
+		assert.Equal(t, -1, s.Stats().HostAvailableMiB)
+		assert.Equal(t, 1, s.Stats().EffectiveLimit)
+		s.SetMemory(common.QueueMemory{HostMiB: -1, LimitMiB: 1536, ContainerMiB: 0})
+		assert.Zero(t, s.Stats().EffectiveTotal)
+		s.SetMemory(common.QueueMemory{HostMiB: 0, LimitMiB: -1})
+		assert.Zero(t, s.Stats().EffectiveTotal)
+		cfg.Mode = "observe"
+		s.Configure(cfg)
+		observed := admitNow(t, s, 1, "large", 100<<20)
+		cfg.Mode = "enforce"
+		cfg.MemoryGuard = false
+		s.Configure(cfg)
+		admitNow(t, s, 2, "large", 100<<20).Release()
+		observed.Release()
+		assert.Equal(t, 8, s.Stats().EffectiveTotal)
+	})
+}
+
 func TestSchedulerConcurrentBacklogAndStaticDownshift(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := schedulerConfig()
-		cfg.MaxConcurrent, cfg.MemoryGuard = 3, true
+		cfg.MaxConcurrent, cfg.MaxWaiting, cfg.MemoryGuard = 4, 5, true
 		s := New(cfg)
-		s.SetAvailableMiB(900)
+		s.SetMemory(common.QueueMemory{HostMiB: 900})
 		start := make(chan struct{})
 		results := make(chan acquisition, 5)
 		for id := range 5 {
@@ -319,10 +477,12 @@ func TestSchedulerConcurrentBacklogAndStaticDownshift(t *testing.T) {
 		require.ErrorIs(t, (<-results).err, ErrFull)
 		require.Equal(t, 4, s.Stats().Waiting)
 
-		// One sample must fill all three slots without another tick or release.
-		s.SetAvailableMiB(4096)
-		synctest.Wait()
-		require.Len(t, results, 3)
+		// Let the backlog recover one slot at a time, retaining an ordinary slot.
+		for _, admitted := range []int{0, 1, 2, 3} {
+			s.SetMemory(common.QueueMemory{HostMiB: 4096})
+			synctest.Wait()
+			require.Len(t, results, admitted)
+		}
 		var running [3]*Permit
 		for i := range running {
 			r := <-results

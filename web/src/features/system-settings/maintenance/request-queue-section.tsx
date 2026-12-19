@@ -143,28 +143,46 @@ function QueueStats(props: RequestQueueSnapshot) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const stats = props.stats
+  const enforcing = props.config.mode === 'enforce'
+  const memory = (mib?: number) =>
+    mib === undefined || mib < 0 ? '—' : `${formatNumber(mib, locale)} MiB`
+  const limit = (value?: number) =>
+    enforcing && value !== undefined ? formatNumber(value, locale) : '—'
+  const legacyMemory =
+    stats.available_mib < 0 ? t('Unknown') : memory(stats.available_mib)
   const current = [
     [t('Running requests'), formatNumber(stats.active, locale)],
     [t('Waiting requests'), formatNumber(stats.waiting, locale)],
     [t('Waiting users'), formatNumber(stats.waiting_users, locale)],
-    [
-      t('Effective concurrency (large/unknown)'),
-      props.config.mode === 'enforce'
-        ? formatNumber(stats.effective_limit, locale)
-        : '—',
-    ],
-    [
-      t('Available memory'),
-      stats.available_mib < 0
-        ? t('Unknown')
-        : `${formatNumber(stats.available_mib, locale)} MiB`,
-    ],
+    [t('Effective concurrency (large/unknown)'), limit(stats.effective_limit)],
+    stats.host_available_mib === undefined
+      ? [t('Available memory'), legacyMemory]
+      : [t('Total limit'), limit(stats.effective_total)],
     [
       t('Mean queue time'),
       t('{{value}} ms', { value: formatNumber(stats.average_wait_ms, locale) }),
     ],
   ]
   const rows = [
+    stats.host_available_mib !== undefined &&
+      ([
+        t('Memory protection'),
+        [
+          [t('Host available memory'), memory(stats.host_available_mib)],
+          [
+            t('New API container headroom'),
+            memory(stats.container_available_mib),
+          ],
+          [
+            t('Medium and larger (including unknown)'),
+            limit(stats.effective_heavy),
+          ],
+          [
+            t('Shared body budget'),
+            enforcing ? memory(stats.body_budget_mib) : '—',
+          ],
+        ],
+      ] as const),
     [
       t('Running by size'),
       [
@@ -209,29 +227,36 @@ function QueueStats(props: RequestQueueSnapshot) {
           </div>
         ))}
       </dl>
-      {rows.map(([title, entries]) => (
-        <div
-          key={title}
-          className='flex flex-wrap items-baseline gap-x-4 gap-y-1 text-xs xl:grid xl:grid-cols-6 xl:gap-x-3'
-        >
-          <h5 className='font-medium'>{title}</h5>
-          <dl
-            aria-label={title}
-            className='flex flex-wrap gap-x-4 gap-y-1 xl:col-span-5 xl:grid xl:grid-cols-subgrid'
+      {rows.map((row) => {
+        if (!row) return null
+        const [title, entries] = row
+        return (
+          <div
+            key={title}
+            className='flex flex-wrap items-baseline gap-x-4 gap-y-1 text-xs xl:grid xl:grid-cols-6 xl:gap-x-3'
           >
-            {entries.map(([label, value]) => (
-              <div key={label} className='flex flex-wrap gap-x-1.5'>
-                <dt className='text-muted-foreground'>{label}</dt>
-                <dd aria-label={label} className='font-medium wrap-anywhere'>
-                  {typeof value === 'number'
-                    ? formatNumber(value, locale)
-                    : value}
-                </dd>
-              </div>
-            ))}
-          </dl>
-        </div>
-      ))}
+            <h5 className='font-medium'>{title}</h5>
+            <dl
+              aria-label={title}
+              className='flex flex-wrap gap-x-4 gap-y-1 xl:col-span-5 xl:grid xl:grid-cols-subgrid'
+            >
+              {entries.map(([label, value]) => (
+                <div
+                  key={label}
+                  className='flex min-w-0 flex-wrap gap-x-1.5 wrap-anywhere'
+                >
+                  <dt className='text-muted-foreground'>{label}</dt>
+                  <dd aria-label={label} className='font-medium wrap-anywhere'>
+                    {typeof value === 'number'
+                      ? formatNumber(value, locale)
+                      : value}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+        )
+      })}
     </div>
   )
 }

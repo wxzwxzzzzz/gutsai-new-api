@@ -159,17 +159,34 @@ func CheckSystemOverload(status SystemStatus, config PerformanceMonitorConfig, n
 	return nil
 }
 
-// AvailableMemoryMiB reports the tighter of host MemAvailable and this process's
-// cgroup headroom. It cannot measure a sibling container's private memory limit.
-func AvailableMemoryMiB() int {
+// QueueMemory keeps physical host memory separate from this gateway's cgroup.
+// A negative value means unavailable. A zero limit means no local hard limit.
+type QueueMemory struct {
+	HostMiB      int
+	ContainerMiB int
+	LimitMiB     int
+}
+
+func ReadQueueMemory() QueueMemory {
 	info, err := mem.VirtualMemory()
-	if err != nil || info.Total == 0 {
-		return -1
+	if err != nil {
+		info = nil
 	}
-	available := info.Available
-	usage := newContainerUsage()
-	if limit, used, ok := usage.memoryWorkingSet(); ok {
-		available = min(available, limit-min(limit, used))
+	return newContainerUsage().queueMemory(info)
+}
+
+func (u *containerUsage) queueMemory(info *mem.VirtualMemoryStat) QueueMemory {
+	m := QueueMemory{HostMiB: -1, ContainerMiB: -1, LimitMiB: -1}
+	if info != nil && info.Total != 0 {
+		// Swap is an emergency buffer, never an admission credit.
+		m.HostMiB = int(min(info.Total, info.Available) >> 20)
 	}
-	return int(available >> 20)
+	if limit, used, ok := u.memoryWorkingSet(); ok {
+		m.LimitMiB = 0
+		if limit > 0 {
+			m.LimitMiB = max(1, int(limit>>20))
+			m.ContainerMiB = int((limit - min(limit, used)) >> 20)
+		}
+	}
+	return m
 }

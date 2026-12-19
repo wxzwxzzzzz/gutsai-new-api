@@ -157,11 +157,54 @@ describe('request queue settings', () => {
     ).toHaveAccessibleDescription(/memory budget/)
     expect(
       screen.getByRole('switch', {
-        name: /Reduce concurrency for large and unknown-size/,
+        name: 'Adapt concurrency to memory pressure',
       })
     ).toHaveAccessibleDescription(
-      'Memory protection uses this host and the New API container, not a separate upstream container.'
+      /host and New API container separately.*ordinary requests.*swap/i
     )
+  })
+
+  it('shows host and container headroom separately and distinguishes a pause from a disabled limit', async () => {
+    vi.spyOn(api, 'get')
+      .mockResolvedValueOnce(
+        snapshot(
+          { mode: 'enforce', max_concurrent: 8 },
+          {
+            host_available_mib: 4096,
+            container_available_mib: 896,
+            effective_total: 8,
+            effective_heavy: 7,
+            effective_limit: 2,
+            body_budget_mib: 179,
+          }
+        )
+      )
+      .mockResolvedValue(
+        snapshot(
+          { mode: 'observe' },
+          { host_available_mib: 0, effective_total: 0, effective_heavy: 0 }
+        )
+      )
+    const { user } = renderQueue()
+    const load = within(
+      await screen.findByRole('group', { name: 'Current load' })
+    )
+    const metric = (name: string) => load.getByRole('definition', { name })
+    expect(metric('Host available memory')).toHaveTextContent('4,096 MiB')
+    expect(metric('New API container headroom')).toHaveTextContent('896 MiB')
+    expect(metric('Total limit')).toHaveTextContent('8')
+    expect(metric('Medium and larger (including unknown)')).toHaveTextContent(
+      '7'
+    )
+    expect(metric('Effective concurrency (large/unknown)')).toHaveTextContent(
+      '2'
+    )
+    expect(metric('Shared body budget')).toHaveTextContent('179 MiB')
+    await user.click(refresh())
+    await load.findByText('Observe (no queue)')
+    expect(metric('Total limit')).toHaveTextContent('—')
+    expect(metric('New API container headroom')).toHaveTextContent('—')
+    expect(metric('Host available memory')).toHaveTextContent('0 MiB')
   })
 
   it('accepts an old snapshot without showing routing or bypass controls and saves only the eight current options', async () => {
@@ -400,7 +443,7 @@ describe('request queue settings', () => {
       .mockResolvedValue({ data: { success: true } })
     const { user } = renderQueue()
     const guard = await screen.findByRole('switch', {
-      name: /Reduce concurrency for large and unknown-size/,
+      name: 'Adapt concurrency to memory pressure',
     })
     expect(guard).not.toBeChecked()
     await user.click(guard)

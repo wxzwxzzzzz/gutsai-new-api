@@ -91,6 +91,9 @@ func modelAdmission(event bool) gin.HandlerFunc {
 				info.BodyBytes = info.DeclaredBytes
 			} else if !prepareAdmittedBody(c, info, maxBytes) {
 				return
+			} else if class == "unknown" && info.BodyBytes != nil && c.GetHeader("Content-Encoding") == "" {
+				// Unsupported encodings keep their full reservation.
+				permit.ConfirmDecodedSize(*info.BodyBytes, cfg)
 			}
 			c.Set(requestqueue.LogKey, info)
 			c.Next()

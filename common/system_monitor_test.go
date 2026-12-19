@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shirou/gopsutil/mem"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -184,6 +185,32 @@ func TestContainerMemoryUsageFallsBackWhenUnavailable(t *testing.T) {
 			}
 			_, ok := usage.memoryUsage()
 			assert.False(t, ok, "拿不到可信工作集时交由调用方回退宿主机口径")
+		})
+	}
+}
+
+func TestQueueMemorySeparatesHostFromLocalWorkingSet(t *testing.T) {
+	host := &mem.VirtualMemoryStat{Total: 7555 << 20, Available: 4096 << 20, SwapTotal: 4096 << 20, SwapFree: 4096 << 20}
+	for _, tc := range []struct {
+		name        string
+		files       map[string]string
+		limit, free int
+	}{
+		{"v2", map[string]string{"memory.max": "1610612736", "memory.current": "805306368", "memory.stat": "inactive_file 134217728"}, 1536, 896},
+		{"v1", map[string]string{"memory/memory.limit_in_bytes": "1610612736", "memory/memory.usage_in_bytes": "805306368", "memory/memory.stat": "total_inactive_file 134217728"}, 1536, 896},
+		{"usage above limit", map[string]string{"memory.max": "1610612736", "memory.current": "2000000000", "memory.stat": "inactive_file 0"}, 1536, 0},
+		{"incomplete", map[string]string{"memory.max": "1610612736", "memory.current": "0"}, -1, -1},
+		{"missing v2 limit", map[string]string{"memory.current": "100"}, -1, -1},
+		{"missing v1 limit", map[string]string{"memory/memory.usage_in_bytes": "100"}, -1, -1},
+		{"unlimited", map[string]string{"memory.max": "max"}, 0, -1},
+		{"no cgroup", nil, 0, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := newTestContainerUsage(t, 2, tc.files)
+			got := u.queueMemory(host)
+			assert.Equal(t, QueueMemory{HostMiB: 4096, LimitMiB: tc.limit, ContainerMiB: tc.free}, got)
+			got.HostMiB = -1
+			assert.Equal(t, got, u.queueMemory(nil))
 		})
 	}
 }

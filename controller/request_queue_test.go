@@ -265,6 +265,35 @@ func TestRequestQueueResponses(t *testing.T) {
 		assert.NotContains(t, res.Body.String(), "wait_ms")
 		assert.False(t, res.bounded)
 	})
+	t.Run("only successfully decoded uploads return unused capacity", func(t *testing.T) {
+		guarded := cfg
+		guarded.MemoryGuard = true
+		s.Configure(guarded)
+		defer s.Configure(cfg)
+		s.SetMemory(common.QueueMemory{HostMiB: 4096})
+		engine.POST("/queue-probe", func(c *gin.Context) {
+			info := c.MustGet(requestqueue.LogKey).(*requestqueue.Observation)
+			assert.Equal(t, "unknown", info.Class, "retain the admission decision for the log")
+			c.JSON(http.StatusOK, s.Stats())
+		})
+		for _, encoding := range []string{"gzip", "unsupported", ""} {
+			req, _ := makeRequest(t.Context(), encoding == "gzip")
+			req.URL.Path = "/queue-probe"
+			req.Header.Set("Content-Encoding", encoding)
+			req.ContentLength = -1
+			res := serve(req)
+			require.Equal(t, http.StatusOK, res.Code)
+			var stats requestqueue.Stats
+			require.NoError(t, common.Unmarshal(res.Body.Bytes(), &stats))
+			assert.Equal(t, 1, stats.Active)
+			if encoding == "unsupported" {
+				assert.Equal(t, 1, stats.Unknown)
+			} else {
+				assert.Equal(t, 1, stats.Normal)
+			}
+			assert.Zero(t, s.Stats().Active)
+		}
+	})
 	t.Run("mixed routes and compact requests use the same global slots", func(t *testing.T) {
 		blocker, probe, done := waitForSlot(t, t.Context())
 		require.NoError(t, db.Create(&model.Channel{Id: 2, Group: user.Group, Models: "other", Status: common.ChannelStatusEnabled}).Error)

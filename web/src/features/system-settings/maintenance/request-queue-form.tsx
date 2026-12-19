@@ -199,11 +199,9 @@ export function RequestQueueForm(props: RequestQueueFormProps) {
           render={({ field }) => (
             <SettingsSwitchField
               controlId={`${id}-memory`}
-              label={t(
-                'Reduce concurrency for large and unknown-size requests when memory is low'
-              )}
+              label={t('Adapt concurrency to memory pressure')}
               description={t(
-                'Memory protection uses this host and the New API container, not a separate upstream container.'
+                'Checks the host and New API container separately. Reserves one slot for ordinary requests when capacity exceeds one. Ignores swap and upstream containers. Critical pressure pauses new requests. Limits recover gradually.'
               )}
               checked={field.value}
               onCheckedChange={field.onChange}
