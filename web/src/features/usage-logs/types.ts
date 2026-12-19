@@ -199,8 +199,21 @@ export type RequestPluginAdminStep = {
   findings?: { rule: string; category?: string; count: number }[]
 }
 
+export interface RequestQueueInfo {
+  mode: 'observe' | 'enforce'
+  /** Predicted at admission, not derived from the final body size. */
+  class: 'normal' | 'medium' | 'large' | 'unknown'
+  /** Actual bytes read after decompression, if the body was read. */
+  body_bytes?: number
+  declared_bytes?: number
+  wait_ms?: number
+}
+
 export interface LogOtherData {
+  /** Recorded only for enforced queuing. Zero means immediate admission. */
+  queue_wait_ms?: number
   admin_info?: {
+    request_queue?: RequestQueueInfo
     request_policy?: PolicyEvent[]
     request_plugins?: RequestPluginAdminStep[]
     is_multi_key?: boolean

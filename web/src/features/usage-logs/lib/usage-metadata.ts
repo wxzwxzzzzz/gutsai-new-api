@@ -18,11 +18,13 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { TFunction } from 'i18next'
 
+import { formatBytes, formatNumber } from '@/lib/format'
+
 import { LOG_TYPE_ENUM } from '../constants'
 import type { UsageLog } from '../data/schema'
-import type { LogOtherData } from '../types'
+import type { LogOtherData, RequestQueueInfo } from '../types'
 import { isViolationFeeLog } from './format'
-import { isPerCallBilling } from './utils'
+import { isPerCallBilling, isTimingLogType } from './utils'
 
 export function getGroupRatio(other: LogOtherData | null): number | null {
   const userGroupRatio = other?.user_group_ratio
@@ -75,4 +77,86 @@ export function logEndpoint(path: unknown): string {
     return ''
   }
   return path.split(/[?#]/, 1)[0]
+}
+
+function recordedCount(value: number | undefined): number | undefined {
+  return value != null && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : undefined
+}
+
+/** The self endpoint only records a wait for enforced requests. Never fall
+ * back to an admin measurement in a personal view, even for an admin user. */
+export function logRequestQueue(
+  log: UsageLog,
+  other: LogOtherData | null,
+  isAdmin: boolean,
+  viewerId?: number
+): Partial<RequestQueueInfo> | undefined {
+  if (!isTimingLogType(log.type) || !other) return
+  if (!isAdmin && viewerId != null && log.user_id !== viewerId) return
+
+  const record = other.admin_info?.request_queue
+  if (record && record.mode !== 'observe' && record.mode !== 'enforce') return
+
+  const wait = recordedCount(other.queue_wait_ms)
+  if (!isAdmin || !record) {
+    if (record?.mode === 'observe' || wait == null) return
+    return { wait_ms: wait }
+  }
+  return {
+    mode: record.mode,
+    class: record.class,
+    body_bytes: recordedCount(record.body_bytes),
+    declared_bytes: recordedCount(record.declared_bytes),
+    wait_ms:
+      record.mode === 'enforce'
+        ? (recordedCount(record.wait_ms) ?? wait)
+        : undefined,
+  }
+}
+
+export function requestClassLabel(value: unknown, t: TFunction): string {
+  switch (value) {
+    case 'normal':
+      return t('Normal')
+    case 'medium':
+      return t('Medium')
+    case 'large':
+      return t('Large')
+    case 'unknown':
+      return t('Unknown')
+    default:
+      return ''
+  }
+}
+
+export function queueWaitLabel(
+  ms: number,
+  t: TFunction,
+  locale?: string
+): string {
+  const duration = t('{{value}} ms', { value: formatNumber(ms, locale) })
+  return ms === 0 ? `${t('No wait')} (${duration})` : duration
+}
+
+/** TanStack caches accessor results. Localize raw measurements at render time
+ * so the desktop cell and the mobile inspection dialog follow language changes. */
+export function logMetadataText(
+  id: string,
+  value: unknown,
+  t: TFunction,
+  locale?: string
+): string {
+  switch (id) {
+    case 'request_size':
+      return typeof value === 'number' ? formatBytes(value, locale) : ''
+    case 'request_class':
+      return requestClassLabel(value, t)
+    case 'queue_wait_ms':
+      if (value === 'observe') return t('Observe only')
+      return typeof value === 'number' ? queueWaitLabel(value, t, locale) : ''
+    default:
+      return typeof value === 'string' ? value : ''
+  }
 }

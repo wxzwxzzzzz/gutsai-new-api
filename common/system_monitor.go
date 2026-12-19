@@ -158,3 +158,18 @@ func CheckSystemOverload(status SystemStatus, config PerformanceMonitorConfig, n
 	}
 	return nil
 }
+
+// AvailableMemoryMiB reports the tighter of host MemAvailable and this process's
+// cgroup headroom. It cannot measure a sibling container's private memory limit.
+func AvailableMemoryMiB() int {
+	info, err := mem.VirtualMemory()
+	if err != nil || info.Total == 0 {
+		return -1
+	}
+	available := info.Available
+	usage := newContainerUsage()
+	if limit, used, ok := usage.memoryWorkingSet(); ok {
+		available = min(available, limit-min(limit, used))
+	}
+	return int(available >> 20)
+}

@@ -52,6 +52,7 @@ import { getUserAvatarFallback, getUserAvatarStyle } from '@/lib/avatar'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
 import { formatLogQuota, formatTimestampToDate } from '@/lib/format'
 import { cn } from '@/lib/utils'
+import { useAuthStore } from '@/stores/auth-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { LOG_TYPE_ALL_VALUE } from '../../constants'
@@ -341,6 +342,7 @@ export function useCommonLogsColumns(
   enhanced = false
 ): ColumnDef<UsageLog>[] {
   const { t } = useTranslation()
+  const viewerId = useAuthStore((state) => state.auth.user?.id)
   const currency = useSystemConfigStore((state) => state.config.currency)
   return useMemo(() => {
     const columns: ColumnDef<UsageLog>[] = [
@@ -886,8 +888,8 @@ export function useCommonLogsColumns(
       }
     )
 
-    return enhanced ? enhanceLogColumns(columns, isAdmin, t) : columns
+    return enhanced ? enhanceLogColumns(columns, isAdmin, t, viewerId) : columns
     // Log formatters read currency settings from the store.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [t, isAdmin, isRoot, showBillingSource, enhanced, currency])
+  }, [t, isAdmin, isRoot, showBillingSource, enhanced, viewerId, currency])
 }

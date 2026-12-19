@@ -4,11 +4,13 @@ import (
 	"maps"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/pkg/requestqueue"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -17,6 +19,9 @@ import (
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"gorm.io/gorm"
 )
+
+// Serialize queue updates with option refreshes, including across a DB commit.
+var queueOptionMu sync.Mutex
 
 type Option struct {
 	Key   string `json:"key" gorm:"primaryKey"`
@@ -198,6 +203,8 @@ func InitOptionMap() {
 // LoadOptionsFromDatabase applies every stored option. A failed read keeps
 // the options in memory as they are.
 func LoadOptionsFromDatabase() error {
+	queueOptionMu.Lock()
+	defer queueOptionMu.Unlock()
 	requestPolicyOptionMutex.Lock()
 	defer requestPolicyOptionMutex.Unlock()
 	passkeyOptionMutex.Lock()
@@ -211,8 +218,12 @@ func LoadOptionsFromDatabase() error {
 			common.SysError(common.LogText("invalid request policy: %s", err.Error()))
 		}
 	}()
+	queueFound := false
 	passkeyOptions := make(map[string]string)
 	for _, option := range options {
+		if option.Key == requestqueue.OptionKey {
+			queueFound = true
+		}
 		if IsPasskeyDomainOption(option.Key) {
 			passkeyOptions[option.Key] = option.Value
 			continue
@@ -221,6 +232,12 @@ func LoadOptionsFromDatabase() error {
 		if err != nil {
 			common.SysLog(common.LogText("failed to update option map: %s", err.Error()))
 		}
+	}
+	if !queueFound {
+		requestqueue.Default.Configure(requestqueue.DefaultConfig())
+		common.OptionMapRWMutex.Lock()
+		delete(common.OptionMap, requestqueue.OptionKey)
+		common.OptionMapRWMutex.Unlock()
 	}
 	applyPasskeyDomainOptions(passkeyOptions)
 	return nil
@@ -237,6 +254,10 @@ func SyncOptions(frequency int) {
 }
 
 func validateOptionValue(key string, value string) error {
+	if key == requestqueue.OptionKey {
+		_, err := requestqueue.ParseConfig(value)
+		return err
+	}
 	if key == legacyAccessTokenRetireAtKey {
 		return errLegacyRetireAtReadOnly
 	}
@@ -289,6 +310,10 @@ func validateOptionValue(key string, value string) error {
 }
 
 func UpdateOption(key string, value string) error {
+	if key == requestqueue.OptionKey {
+		// Use the transactional path: never publish or report a failed write as saved.
+		return UpdateOptionsBulk(map[string]string{key: value})
+	}
 	if IsRequestPolicyOption(key) {
 		return UpdateRequestPolicyOptions(map[string]string{key: value})
 	}
@@ -324,6 +349,13 @@ func UpdateOption(key string, value string) error {
 // is touched — safe for callers that must commit a set of related options
 // atomically (e.g. payment gateway binding).
 func UpdateOptionsBulk(values map[string]string) error {
+	if _, ok := values[requestqueue.OptionKey]; ok {
+		if len(values) != 1 {
+			return common.NewMessage("Invalid parameters")
+		}
+		queueOptionMu.Lock()
+		defer queueOptionMu.Unlock()
+	}
 	if len(values) == 0 {
 		return nil
 	}
@@ -395,6 +427,13 @@ func updateOptionMap(key string, value string) (err error) {
 	}
 	common.OptionMapRWMutex.Lock()
 	defer common.OptionMapRWMutex.Unlock()
+	if key == requestqueue.OptionKey {
+		cfg, parseErr := requestqueue.ParseConfig(value)
+		if parseErr != nil {
+			return parseErr
+		}
+		requestqueue.Default.Configure(cfg)
+	}
 	common.OptionMap[key] = value
 
 	// 检查是否是模型配置 - 使用更规范的方式处理

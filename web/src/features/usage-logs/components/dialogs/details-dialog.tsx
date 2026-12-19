@@ -105,6 +105,7 @@ import {
   RequestPluginRecord,
 } from '../request-plugin-record'
 import { DetailRow, DetailSection } from './log-detail-layout'
+import { RequestQueueDetails } from './request-queue-details'
 
 // Maps a channel-update changed-field token (as recorded by the backend audit)
 // to its i18n label key for display in the audit details.
@@ -816,6 +817,13 @@ export function DetailsDialog(props: DetailsDialogProps) {
                     )}
                 </span>
               }
+            />
+          )}
+          {showTiming && other && (
+            <RequestQueueDetails
+              log={props.log}
+              other={other}
+              isAdmin={props.isAdmin}
             />
           )}
         </div>

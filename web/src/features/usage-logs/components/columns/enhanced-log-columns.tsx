@@ -18,12 +18,14 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { ColumnDef } from '@tanstack/react-table'
 import type { TFunction } from 'i18next'
+import { useTranslation } from 'react-i18next'
 
 import { CopyButton } from '@/components/copy-button'
 import { TruncatedCell } from '@/components/data-table'
 import { GroupBadge } from '@/components/group-badge'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
+import { toIntlLocale } from '@/i18n/languages'
 
 import type { UsageLog } from '../../data/schema'
 import { getReasoningEffortVariant, parseLogOther } from '../../lib/format'
@@ -31,6 +33,8 @@ import {
   getGroupRatio,
   logBillingMode,
   logEndpoint,
+  logMetadataText,
+  logRequestQueue,
 } from '../../lib/usage-metadata'
 import { isDisplayableLogType, isTimingLogType } from '../../lib/utils'
 import type { LogOtherData } from '../../types'
@@ -40,7 +44,8 @@ import { useUsageLogsContext } from '../usage-logs-provider'
 export function enhanceLogColumns(
   base: ColumnDef<UsageLog>[],
   isAdmin: boolean,
-  t: TFunction
+  t: TFunction,
+  viewerId?: number
 ) {
   const columns: ColumnDef<UsageLog>[] = []
   // Reduce the default 150px budget for short metrics. Long values can still
@@ -58,7 +63,7 @@ export function enhanceLogColumns(
     id: string,
     header: string,
     size: number,
-    accessorFn: (log: UsageLog) => string | undefined,
+    accessorFn: (log: UsageLog) => string | number | undefined,
     copy = false
   ): ColumnDef<UsageLog> {
     return {
@@ -67,9 +72,11 @@ export function enhanceLogColumns(
       size,
       accessorFn,
       cell: function Metadata({ getValue }) {
+        const { t, i18n } = useTranslation()
         const { sensitiveVisible } = useUsageLogsContext()
-        const value = getValue<string>()
-        if (!value || typeof value !== 'string') return '—'
+        const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+        const value = logMetadataText(id, getValue(), t, locale)
+        if (!value) return '—'
         if (!sensitiveVisible) return '••••'
         if (copy) {
           return (
@@ -93,11 +100,15 @@ export function enhanceLogColumns(
     }
   }
 
-  // Share one decode of each immutable billing snapshot across the added fields.
+  // Share one decode of each immutable log snapshot across the added fields.
   const metadata = new WeakMap<UsageLog, LogOtherData | null>()
   function other(log: UsageLog) {
     if (!metadata.has(log)) metadata.set(log, parseLogOther(log.other))
     return metadata.get(log) ?? null
+  }
+
+  function queue(log: UsageLog) {
+    return logRequestQueue(log, other(log), isAdmin, viewerId)
   }
 
   for (const original of base) {
@@ -231,6 +242,31 @@ export function enhanceLogColumns(
             accessorFn: (log) => logBillingMode(log, other(log), t),
             cell: ({ getValue }) => getValue<string>() || '—',
           }
+        )
+        break
+      case 'use_time':
+        columns.push(column)
+        if (isAdmin) {
+          columns.push(
+            textColumn(
+              'request_size',
+              t('Request size'),
+              96,
+              (log) => queue(log)?.body_bytes
+            ),
+            textColumn(
+              'request_class',
+              t('Request class'),
+              98,
+              (log) => queue(log)?.class
+            )
+          )
+        }
+        columns.push(
+          textColumn('queue_wait_ms', t('Queue wait'), 110, (log) => {
+            const record = queue(log)
+            return record?.mode === 'observe' ? 'observe' : record?.wait_ms
+          })
         )
         break
       case 'content':

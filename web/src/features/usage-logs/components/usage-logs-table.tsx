@@ -233,6 +233,9 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
           request_id: !isAdmin,
           upstream_request_id: false,
           user_agent: false,
+          request_size: false,
+          request_class: false,
+          queue_wait_ms: false,
         }
       : undefined,
     pagination,

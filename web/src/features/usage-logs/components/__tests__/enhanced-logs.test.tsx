@@ -164,7 +164,20 @@ test('admin can identify a user, key and effort, and masking hides their values'
 
 test('admin switching to only mine cannot see or filter on privileged data even when a stale payload includes it', async () => {
   const user = userEvent.setup()
-  const calls = await renderLogs(ROLE.ADMIN)
+  const calls = await renderLogs(ROLE.ADMIN, {
+    other: JSON.stringify({
+      queue_wait_ms: 18,
+      admin_info: {
+        request_queue: {
+          mode: 'enforce',
+          class: 'large',
+          body_bytes: 512,
+          declared_bytes: 260,
+          wait_ms: 701,
+        },
+      },
+    }),
+  })
   await user.click(screen.getByRole('tab', { name: 'Only Mine' }))
   expect(await screen.findByText('self-req')).toBeVisible()
   expect(calls.at(-1)?.pathname).toBe('/api/log/self')
@@ -179,7 +192,16 @@ test('admin switching to only mine cannot see or filter on privileged data even 
   ).not.toBeInTheDocument()
   expect(within(menu).queryByText('Channel')).not.toBeInTheDocument()
   expect(within(menu).queryByText('Username')).not.toBeInTheDocument()
+  expect(within(menu).queryByText('Request size')).not.toBeInTheDocument()
+  expect(within(menu).queryByText('Request class')).not.toBeInTheDocument()
+  const wait = within(menu).getByRole('menuitemcheckbox', {
+    name: 'Queue wait',
+  })
+  expect(wait).not.toBeChecked()
+  await user.click(wait)
   await user.keyboard('{Escape}')
+  expect(screen.getByText('18 ms')).toBeVisible()
+  expect(screen.queryByText('701 ms')).not.toBeInTheDocument()
   await user.click(screen.getByRole('button', { name: /^Expand/ }))
   expect(
     screen.queryByPlaceholderText('Upstream Request ID')
@@ -187,6 +209,143 @@ test('admin switching to only mine cannot see or filter on privileged data even 
   await user.click(screen.getByTitle('Click to view full details'))
   const dialog = await screen.findByRole('dialog')
   expect(within(dialog).queryByText('provider-req')).not.toBeInTheDocument()
+  expect(within(dialog).getByText('18 ms')).toBeVisible()
+  expect(dialog).not.toHaveTextContent(/Queue mode|Large|512 B|260 B|701 ms/)
+})
+
+test('admin queue columns are opt-in and show observed admission data without inventing a wait', async () => {
+  const user = userEvent.setup()
+  await renderLogs(ROLE.ADMIN, {
+    use_time: 2.5,
+    other: JSON.stringify({
+      queue_wait_ms: 870,
+      admin_info: {
+        request_queue: {
+          mode: 'observe',
+          class: 'unknown',
+          body_bytes: 1_200_023,
+          declared_bytes: 417,
+          wait_ms: 438,
+        },
+      },
+    }),
+  })
+  const table = within(screen.getByRole('table'))
+  await user.click(screen.getByRole('button', { name: 'View' }))
+  const menu = within(await screen.findByRole('menu'))
+  for (const name of ['Request size', 'Request class', 'Queue wait']) {
+    const toggle = menu.getByRole('menuitemcheckbox', { name })
+    expect(toggle).not.toBeChecked()
+    await user.click(toggle)
+    expect(toggle).toBeChecked()
+  }
+  await user.keyboard('{Escape}')
+  expect(table.getByText('1.2 MB')).toBeVisible()
+  expect(table.getByText('Unknown')).toBeVisible()
+  expect(table.getByText('Observe only')).toBeVisible()
+  expect(table.getByText('2.5s')).toBeVisible()
+  expect(table.queryByText(/(870|438) ms/)).not.toBeInTheDocument()
+  await user.click(screen.getByTitle('Click to view full details'))
+  const dialog = await screen.findByRole('dialog')
+  expect(within(dialog).getByText('Observe only')).toBeVisible()
+  expect(within(dialog).getByText('Size after decompression')).toBeVisible()
+  expect(within(dialog).getByText('1,200,023 B')).toBeVisible()
+  expect(within(dialog).getByText('Declared size')).toBeVisible()
+  expect(within(dialog).getByText('417 B')).toBeVisible()
+  expect(within(dialog).getByText('Admission class')).toBeVisible()
+  expect(within(dialog).getByText(/Compressed requests/)).toBeVisible()
+  expect(dialog).not.toHaveTextContent(/Queue wait|870 ms|438 ms/)
+  await user.keyboard('{Escape}')
+  await user.click(screen.getByRole('button', { name: 'Hide' }))
+  expect(
+    table.queryByText(/1\.2 MB|Unknown|Observe only/)
+  ).not.toBeInTheDocument()
+  expect(table.getByText('2.5s')).toBeVisible()
+})
+
+test('a personal zero wait is visible in details before opting in and stays separate from forwarding time', async () => {
+  const user = userEvent.setup()
+  await renderLogs(ROLE.USER, {
+    use_time: 1.5,
+    is_stream: true,
+    other: JSON.stringify({ queue_wait_ms: 0, frt: 200 }),
+  })
+  expect(screen.queryByText('Queue wait')).not.toBeInTheDocument()
+  await user.click(screen.getByTitle('Click to view full details'))
+  const dialog = within(await screen.findByRole('dialog'))
+  expect(dialog.getByText('No wait (0 ms)')).toBeVisible()
+  expect(dialog.getByText('1.5s')).toBeVisible()
+  expect(dialog.getByText(/FRT: 0.2s/)).toBeVisible()
+  expect(dialog.queryByText('Queue mode')).not.toBeInTheDocument()
+  await user.keyboard('{Escape}')
+  await user.click(screen.getByRole('button', { name: 'View' }))
+  const menu = within(await screen.findByRole('menu'))
+  expect(menu.queryByText('Request size')).not.toBeInTheDocument()
+  expect(menu.queryByText('Request class')).not.toBeInTheDocument()
+  await user.click(menu.getByRole('menuitemcheckbox', { name: 'Queue wait' }))
+  await user.keyboard('{Escape}')
+  expect(screen.getByText('No wait (0 ms)')).toBeVisible()
+  expect(screen.getByText('1.5s')).toBeVisible()
+  expect(screen.getByText('0.2s')).toBeVisible()
+})
+
+test('an old log has no queue details and shows a dash when the wait column is enabled', async () => {
+  const user = userEvent.setup()
+  await renderLogs(ROLE.USER, { other: '{}' })
+  await user.click(screen.getByRole('button', { name: 'View' }))
+  await user.click(
+    await screen.findByRole('menuitemcheckbox', { name: 'Queue wait' })
+  )
+  await user.keyboard('{Escape}')
+  const header = screen.getByRole('columnheader', {
+    name: 'Queue wait',
+  }) as HTMLTableCellElement
+  const row = screen.getByText('local-editor').closest('tr')
+  expect(row?.cells[header.cellIndex]).toHaveTextContent('—')
+  await user.click(screen.getByTitle('Click to view full details'))
+  const dialog = await screen.findByRole('dialog')
+  expect(dialog).not.toHaveTextContent(/Queue wait|Queue mode|No wait/)
+})
+
+test('a mismatched owner in a personal response cannot reveal a wait in the table or details', async () => {
+  const user = userEvent.setup()
+  await renderLogs(ROLE.USER, {
+    user_id: 18,
+    other: JSON.stringify({ queue_wait_ms: 327 }),
+  })
+  await user.click(screen.getByRole('button', { name: 'View' }))
+  await user.click(
+    await screen.findByRole('menuitemcheckbox', { name: 'Queue wait' })
+  )
+  await user.keyboard('{Escape}')
+  expect(screen.queryByText('327 ms')).not.toBeInTheDocument()
+  await user.click(screen.getByTitle('Click to view full details'))
+  const dialog = await screen.findByRole('dialog')
+  expect(dialog).not.toHaveTextContent(/Queue wait|327 ms/)
+})
+
+test('invalid queue measurements do not become a direct admission, a byte count or a class', async () => {
+  const user = userEvent.setup()
+  await renderLogs(ROLE.ADMIN, {
+    other: JSON.stringify({
+      queue_wait_ms: '0',
+      admin_info: {
+        request_queue: {
+          mode: 'enforce',
+          class: 'unexpected-class',
+          body_bytes: -1,
+          declared_bytes: null,
+          wait_ms: 0.1,
+        },
+      },
+    }),
+  })
+  await user.click(screen.getByTitle('Click to view full details'))
+  const dialog = await screen.findByRole('dialog')
+  expect(within(dialog).getByText('Enforced')).toBeVisible()
+  expect(dialog).not.toHaveTextContent(
+    /Queue wait|No wait|unexpected-class|Admission class|Declared size|Size after decompression/
+  )
 })
 
 test('personal view can enable IP and copy a request ID, but cannot reveal these via the table when masked', async () => {
@@ -232,6 +391,11 @@ test('the keyboard switch restores the original columns without requesting user 
   ).toBeChecked()
   expect(
     screen.queryByRole('menuitemcheckbox', { name: 'Upstream Request ID' })
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('menuitemcheckbox', {
+      name: /^(Request size|Request class|Queue wait)$/,
+    })
   ).not.toBeInTheDocument()
   await user.keyboard('{Escape}')
   await user.click(toggle)

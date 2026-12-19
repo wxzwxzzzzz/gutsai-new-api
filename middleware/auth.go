@@ -532,6 +532,11 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 }
 
 func TokenAuth() func(c *gin.Context) {
+	return tokenAuthThen(func(c *gin.Context) { c.Next() })
+}
+
+// Reuse the complete token checks after a queue wait, before touching the body.
+func tokenAuthThen(next gin.HandlerFunc) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// 先检测是否为ws
 		applyWebSocketSubprotocolAuthorization(c.Request.Header)
@@ -653,7 +658,7 @@ func TokenAuth() func(c *gin.Context) {
 		if err != nil {
 			return
 		}
-		c.Next()
+		next(c)
 	}
 }
 

@@ -19,6 +19,10 @@ const (
 	MsgAuthTokenGroupDeprecated   = "auth.token_group_deprecated"
 	MsgAuthChannelSelectForbidden = "auth.channel_select_forbidden"
 
+	MsgQueueBusy             = "request_queue.busy"
+	MsgQueueTimeout          = "request_queue.timeout"
+	MsgQueueUserFull         = "request_queue.user_full"
+	MsgQueueTooLarge         = "request_queue.too_large"
 	MsgRateLimitReached      = "rate_limit.reached"
 	MsgRateLimitTotalReached = "rate_limit.total_reached"
 

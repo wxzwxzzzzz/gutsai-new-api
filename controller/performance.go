@@ -12,11 +12,13 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/pkg/requestqueue"
 	"github.com/gin-gonic/gin"
 )
 
 // PerformanceStats 性能统计信息
 type PerformanceStats struct {
+	RequestQueue requestqueue.Snapshot `json:"request_queue"`
 	// 缓存统计
 	CacheStats common.DiskCacheStats `json:"cache_stats"`
 	// 系统内存统计
@@ -118,8 +120,14 @@ func GetPerformanceStats(c *gin.Context) {
 	// 但为了一致性，我们也可以考虑从 SystemStatus 中获取部分信息
 	diskSpaceInfo = common.GetDiskSpaceInfo()
 
+	c.Header("Cache-Control", "no-store")
+	queue := requestqueue.Default.Snapshot()
+	if !canReadLogUserInfo(c) {
+		queue.Stats.TopUserID, queue.Stats.TopActive = 0, 0
+	}
 	stats := PerformanceStats{
-		CacheStats: cacheStats,
+		RequestQueue: queue,
+		CacheStats:   cacheStats,
 		MemoryStats: MemoryStats{
 			Alloc:        memStats.Alloc,
 			TotalAlloc:   memStats.TotalAlloc,

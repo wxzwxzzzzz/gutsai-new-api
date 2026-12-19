@@ -22,11 +22,13 @@ import {
   useReactTable,
   type VisibilityState,
 } from '@tanstack/react-table'
-import { render, screen, within, waitFor } from '@testing-library/react'
+import { act, render, screen, within, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import i18next from 'i18next'
 import { expect, it, vi } from 'vitest'
 
 import { usageLogSchema, type UsageLog } from '../../data/schema'
+import type { RequestQueueInfo } from '../../types'
 import { useCommonLogsColumns } from '../columns/common-logs-columns'
 import { UsageLogsMobileList } from '../usage-logs-mobile-card'
 import { UsageLogsProvider, useUsageLogsContext } from '../usage-logs-provider'
@@ -413,4 +415,176 @@ it('enhanced mobile masks admin identities, IP and group details without masking
   ).not.toBeInTheDocument()
   expect(screen.queryByText('Group Ratio: 0.2×')).not.toBeInTheDocument()
   expect(screen.getByText('Per Request')).toBeVisible()
+})
+
+function logWithQueue(queue: RequestQueueInfo): UsageLog {
+  return {
+    ...log,
+    other: JSON.stringify({ admin_info: { request_queue: queue } }),
+  }
+}
+
+it('shows the enforced wait independently of forwarding time and never substitutes declared size for a missing body on mobile', async () => {
+  const user = userEvent.setup()
+  const error = logWithQueue({
+    mode: 'enforce',
+    class: 'medium',
+    declared_bytes: 951,
+    wait_ms: 1234,
+  })
+  renderLogs({
+    enhanced: true,
+    logs: [{ ...error, type: 5 }],
+  })
+  expect(screen.queryByText('Request size')).not.toBeInTheDocument()
+  expect(
+    screen.getByRole('button', { name: 'Request class: Medium' })
+  ).toBeVisible()
+  expect(screen.getByText('1.5s')).toBeVisible()
+  const wait = screen.getByRole('button', { name: 'Queue wait: 1,234 ms' })
+  expect(wait.closest('.col-span-2')).not.toBeNull()
+  wait.focus()
+  await user.keyboard('{Enter}')
+  const field = await screen.findByRole('dialog', { name: 'Queue wait' })
+  expect(within(field).getByText('1,234 ms')).toBeVisible()
+  await user.keyboard('{Escape}')
+  await waitFor(() => expect(wait).toHaveFocus())
+  await user.click(screen.getByTitle('Click to view full details'))
+  const dialog = await screen.findByRole('dialog')
+  expect(within(dialog).getByText('Enforced')).toBeVisible()
+  expect(within(dialog).getByText('1,234 ms')).toBeVisible()
+  expect(within(dialog).getByText('951 B')).toBeVisible()
+  expect(within(dialog).queryByText('Size after decompression')).toBeNull()
+})
+
+it('hides mobile queue values and their inspection actions in privacy mode, including in log details', async () => {
+  const user = userEvent.setup()
+  renderLogs({
+    enhanced: true,
+    logs: [
+      logWithQueue({
+        mode: 'observe',
+        class: 'normal',
+        body_bytes: 0,
+        declared_bytes: 91,
+        wait_ms: 0,
+      }),
+    ],
+  })
+  for (const name of [
+    'Request size: 0 B',
+    'Request class: Normal',
+    'Queue wait: Observe only',
+  ]) {
+    expect(screen.getByRole('button', { name })).toBeVisible()
+  }
+  await user.click(screen.getByRole('button', { name: 'Hide sensitive data' }))
+  expect(
+    screen.queryByRole('button', {
+      name: /^(Request size|Request class|Queue wait):/,
+    })
+  ).toBeNull()
+  await user.click(screen.getByTitle('Click to view full details'))
+  const dialog = await screen.findByRole('dialog')
+  expect(dialog).not.toHaveTextContent(
+    /Observe only|Normal|0 B|91 B|Queue wait/
+  )
+  expect(within(dialog).getByText('1.5s')).toBeVisible()
+})
+
+it('only displays the top-level enforced wait in personal mobile logs, even with stale admin measurements', () => {
+  const request_queue = {
+    mode: 'enforce',
+    class: 'large',
+    body_bytes: 12,
+    wait_ms: 58,
+  }
+  const admin_info = { request_queue }
+  renderLogs({
+    admin: false,
+    enhanced: true,
+    logs: [
+      { ...log, other: JSON.stringify({ queue_wait_ms: 7, admin_info }) },
+      { ...log, id: 2, other: JSON.stringify({ admin_info }) },
+      {
+        ...log,
+        id: 3,
+        other: JSON.stringify({
+          queue_wait_ms: 0,
+          admin_info: { request_queue: { ...request_queue, mode: 'observe' } },
+        }),
+      },
+    ],
+  })
+  const wait = screen.getByRole('button', { name: /^Queue wait:/ })
+  expect(wait).toHaveAccessibleName('Queue wait: 7 ms')
+  expect(screen.queryByText('Request size')).not.toBeInTheDocument()
+  expect(screen.queryByText('Request class')).not.toBeInTheDocument()
+})
+
+it('omits hidden mobile columns without removing recorded zeroes from the log details', async () => {
+  const user = userEvent.setup()
+  renderLogs({
+    enhanced: true,
+    visibility: {
+      request_size: false,
+      request_class: false,
+      queue_wait_ms: false,
+    },
+    logs: [
+      logWithQueue({
+        mode: 'enforce',
+        class: 'large',
+        body_bytes: 128,
+        declared_bytes: 0,
+        wait_ms: 0,
+      }),
+    ],
+  })
+  expect(
+    screen.queryByText(/^(Request size|Request class|Queue wait)$/)
+  ).toBeNull()
+  await user.click(screen.getByTitle('Click to view full details'))
+  const dialog = within(await screen.findByRole('dialog'))
+  expect(dialog.getByText('Large')).toBeVisible()
+  expect(dialog.getByText('128 B')).toBeVisible()
+  expect(dialog.getByText('0 B')).toBeVisible()
+  expect(dialog.getByText('No wait (0 ms)')).toBeVisible()
+})
+
+it('reformats the same mobile queue measurements when the interface language changes', async () => {
+  renderLogs({
+    enhanced: true,
+    logs: [
+      logWithQueue({
+        mode: 'enforce',
+        class: 'large',
+        body_bytes: 1_200_000,
+        wait_ms: 1234,
+      }),
+    ],
+  })
+  const original = i18next.language
+  try {
+    for (const [language, size, wait] of [
+      ['en', '1.2 MB', '1,234 ms'],
+      ['fr', '1,2 MB', '1 234 ms'],
+      ['zhCN', '1.2 MB', '1,234 ms'],
+      ['ru', '1,2 MB', '1 234 ms'],
+      ['zhTW', '1.2 MB', '1,234 ms'],
+      ['vi', '1,2 MB', '1.234 ms'],
+      ['ja', '1.2 MB', '1,234 ms'],
+      ['not a language', '1.2 MB', '1,234 ms'],
+    ]) {
+      await act(async () => {
+        await i18next.changeLanguage(language)
+      })
+      expect(screen.getByText(size)).toBeVisible()
+      expect(screen.getByText(wait)).toBeVisible()
+    }
+  } finally {
+    await act(async () => {
+      await i18next.changeLanguage(original)
+    })
+  }
 })

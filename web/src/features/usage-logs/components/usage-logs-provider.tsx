@@ -93,6 +93,11 @@ export function useUsageLogsContext() {
   return context
 }
 
+/** Log details can also be rendered on their own, without a table toolbar. */
+export function useLogSensitiveVisible(): boolean {
+  return useContext(UsageLogsContext)?.sensitiveVisible ?? true
+}
+
 /**
  * Resolves the effective admin scope for usage logs: whether the current
  * user is allowed to view all users' logs (`canManageScope`), and whether

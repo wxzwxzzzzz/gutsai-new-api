@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/requestqueue"
 	"github.com/andybalholm/brotli"
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
@@ -25,83 +26,102 @@ func (rc *readCloser) Close() error {
 
 func DecompressRequestMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if c.Request.Body == nil || c.Request.Method == http.MethodGet {
+		if c.Request.Method == http.MethodPost && c.FullPath() == responsesPath {
+			// gzip.NewReader reads the header. Even that read must wait for admission
+			// in enforcement mode. The route resumes the original decoder on bypass too.
+			if requestqueue.Default.Config().Mode == "enforce" {
+				c.Set(deferredDecoderKey, true)
+				c.Next()
+				return
+			}
+			if c.GetHeader("Content-Encoding") != "" {
+				c.Set(encodedBodyKey, true)
+			}
+		}
+		if prepareRequestBody(c) {
 			c.Next()
-			return
 		}
-		maxMB := constant.MaxRequestBodyMB
-		if maxMB <= 0 {
-			maxMB = 32
-		}
-		maxBytes := int64(maxMB) << 20
-
-		origBody := c.Request.Body
-		wrapMaxBytes := func(body io.ReadCloser) io.ReadCloser {
-			return http.MaxBytesReader(c.Writer, body, maxBytes)
-		}
-		decompressed := false
-
-		switch c.GetHeader("Content-Encoding") {
-		case "gzip":
-			gzipReader, err := gzip.NewReader(origBody)
-			if err != nil {
-				_ = origBody.Close()
-				c.AbortWithStatus(http.StatusBadRequest)
-				return
-			}
-			// Replace the request body with the decompressed data, and enforce a max size (post-decompression).
-			c.Request.Body = wrapMaxBytes(&readCloser{
-				Reader: gzipReader,
-				closeFn: func() error {
-					_ = gzipReader.Close()
-					return origBody.Close()
-				},
-			})
-			decompressed = true
-		case "br":
-			reader := brotli.NewReader(origBody)
-			c.Request.Body = wrapMaxBytes(&readCloser{
-				Reader: reader,
-				closeFn: func() error {
-					return origBody.Close()
-				},
-			})
-			decompressed = true
-		case "zstd":
-			// The frame header sets the decoder's window, and the decoder allocates
-			// it before any output exists, so the output limit below does not bound
-			// it. 8MiB is the window RFC 8878 asks encoders to stay within.
-			// In streaming mode MaxMemory also caps the window at the request limit.
-			// Disable async decoding to avoid reading the body before downstream
-			// middleware (including authentication) decides to consume it.
-			reader, err := zstd.NewReader(origBody,
-				zstd.WithDecoderMaxWindow(8<<20),
-				zstd.WithDecoderMaxMemory(uint64(maxBytes)),
-				zstd.WithDecoderConcurrency(1),
-			)
-			if err != nil {
-				_ = origBody.Close()
-				c.AbortWithStatus(http.StatusBadRequest)
-				return
-			}
-			c.Request.Body = wrapMaxBytes(&readCloser{
-				Reader: reader,
-				closeFn: func() error {
-					reader.Close()
-					return origBody.Close()
-				},
-			})
-			decompressed = true
-		default:
-			// Even for uncompressed bodies, enforce a max size to avoid huge request allocations.
-			c.Request.Body = wrapMaxBytes(origBody)
-		}
-
-		if decompressed {
-			c.Request.Header.Del("Content-Encoding")
-		}
-
-		// Continue processing the request
-		c.Next()
 	}
+}
+
+func prepareRequestBody(c *gin.Context) bool {
+	if c.Request.Body == nil || c.Request.Method == http.MethodGet {
+		return true
+	}
+	maxBytes := maxRequestBytes()
+	origBody := c.Request.Body
+	wrapMaxBytes := func(body io.ReadCloser) io.ReadCloser {
+		return http.MaxBytesReader(c.Writer, body, maxBytes)
+	}
+	decompressed := false
+
+	switch c.GetHeader("Content-Encoding") {
+	case "gzip":
+		gzipReader, err := gzip.NewReader(origBody)
+		if err != nil {
+			_ = origBody.Close()
+			c.AbortWithStatus(http.StatusBadRequest)
+			return false
+		}
+		// Replace the request body with the decompressed data, and enforce a max size (post-decompression).
+		c.Request.Body = wrapMaxBytes(&readCloser{
+			Reader: gzipReader,
+			closeFn: func() error {
+				_ = gzipReader.Close()
+				return origBody.Close()
+			},
+		})
+		decompressed = true
+	case "br":
+		reader := brotli.NewReader(origBody)
+		c.Request.Body = wrapMaxBytes(&readCloser{
+			Reader: reader,
+			closeFn: func() error {
+				return origBody.Close()
+			},
+		})
+		decompressed = true
+	case "zstd":
+		// The frame header sets the decoder's window, and the decoder allocates
+		// it before any output exists, so the output limit below does not bound
+		// it. 8MiB is the window RFC 8878 asks encoders to stay within.
+		// In streaming mode MaxMemory also caps the window at the request limit.
+		// Disable async decoding to avoid reading the body before downstream
+		// middleware (including authentication) decides to consume it.
+		reader, err := zstd.NewReader(origBody,
+			zstd.WithDecoderMaxWindow(8<<20),
+			zstd.WithDecoderMaxMemory(uint64(maxBytes)),
+			zstd.WithDecoderConcurrency(1),
+		)
+		if err != nil {
+			_ = origBody.Close()
+			c.AbortWithStatus(http.StatusBadRequest)
+			return false
+		}
+		c.Request.Body = wrapMaxBytes(&readCloser{
+			Reader: reader,
+			closeFn: func() error {
+				reader.Close()
+				return origBody.Close()
+			},
+		})
+		decompressed = true
+	default:
+		// Even for uncompressed bodies, enforce a max size to avoid huge request allocations.
+		c.Request.Body = wrapMaxBytes(origBody)
+	}
+
+	if decompressed {
+		c.Request.Header.Del("Content-Encoding")
+	}
+
+	return true
+}
+
+func maxRequestBytes() int64 {
+	maxMB := constant.MaxRequestBodyMB
+	if maxMB <= 0 {
+		maxMB = 32
+	}
+	return int64(maxMB) << 20
 }

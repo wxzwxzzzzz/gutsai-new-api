@@ -27,13 +27,15 @@ import { GroupBadge } from '@/components/group-badge'
 import { StatusBadge, type StatusVariant } from '@/components/status-badge'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
+import { toIntlLocale } from '@/i18n/languages'
 import { getUserAvatarFallback, getUserAvatarStyle } from '@/lib/avatar'
 import dayjs from '@/lib/dayjs'
 import { formatLogQuota, formatTimestampToDate } from '@/lib/format'
+import { cn } from '@/lib/utils'
 
 import type { UsageLog } from '../data/schema'
 import { formatModelName, logTokenName, parseLogOther } from '../lib/format'
-import { getGroupRatio } from '../lib/usage-metadata'
+import { getGroupRatio, logMetadataText } from '../lib/usage-metadata'
 import {
   getLogTypeConfig,
   isDisplayableLogType,
@@ -48,6 +50,9 @@ type ExtraField =
   | 'reasoning_effort'
   | 'request_path'
   | 'billing_mode'
+  | 'request_size'
+  | 'request_class'
+  | 'queue_wait_ms'
   | 'ip'
   | 'request_id'
   | 'upstream_request_id'
@@ -74,7 +79,8 @@ export function CommonLogMobileCard<TData>(props: {
   log: UsageLog
   cells: Map<string, Cell<TData, unknown>>
 }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const context = useUsageLogsContext()
   const [selectedField, setSelectedField] = useState<FieldName | null>(null)
   const log = props.log
@@ -89,12 +95,12 @@ export function CommonLogMobileCard<TData>(props: {
   const user = props.cells.get('user')?.getValue<string>() ?? ''
   function extra(id: ExtraField, sensitive = true): LogField {
     const cell = props.cells.get(id)
-    const value = cell?.getValue<string>()
+    const value = logMetadataText(id, cell?.getValue(), t, locale)
     const label = cell?.column.columnDef.header
     return {
       label: typeof label === 'string' ? label : '',
-      value: typeof value === 'string' ? value : '',
-      visible: typeof value === 'string' && !!value,
+      value,
+      visible: !!value,
       sensitive,
     }
   }
@@ -103,6 +109,9 @@ export function CommonLogMobileCard<TData>(props: {
     reasoning_effort: extra('reasoning_effort', false),
     request_path: extra('request_path'),
     billing_mode: extra('billing_mode', false),
+    request_size: extra('request_size'),
+    request_class: extra('request_class'),
+    queue_wait_ms: extra('queue_wait_ms'),
     ip: extra('ip'),
     request_id: extra('request_id'),
     upstream_request_id: extra('upstream_request_id'),
@@ -168,6 +177,9 @@ export function CommonLogMobileCard<TData>(props: {
     'request_id',
     'upstream_request_id',
     'user_agent',
+    'request_size',
+    'request_class',
+    'queue_wait_ms',
   ]
   const visibleMetadata = metadata.filter((id) => fields[id].visible)
   const costCell = props.cells.get('quota')
@@ -287,7 +299,13 @@ export function CommonLogMobileCard<TData>(props: {
               )
             }
             return (
-              <div key={id} className='flex min-w-0 items-center gap-2'>
+              <div
+                key={id}
+                className={cn(
+                  'flex min-w-0 items-center gap-2',
+                  id === 'queue_wait_ms' && 'col-span-2'
+                )}
+              >
                 <span className='text-muted-foreground max-w-[40%] shrink-0 text-xs [overflow-wrap:anywhere]'>
                   {id === 'user' ? (
                     <Avatar className='ring-border/60 size-6 shrink-0 ring-1'>
