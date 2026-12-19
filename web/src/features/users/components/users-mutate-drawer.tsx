@@ -301,6 +301,7 @@ export function UsersMutateDrawer({
           <Form {...form}>
             <form
               id='user-form'
+              noValidate
               onSubmit={form.handleSubmit(onSubmit)}
               className={sideDrawerFormClassName()}
             >
@@ -418,6 +419,37 @@ export function UsersMutateDrawer({
                         value={field.value ?? ''}
                         quietWhenEmpty={isUpdate}
                       />
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+
+                <FormField
+                  control={form.control}
+                  name='request_queue_concurrency'
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>{t('Max concurrent requests')}</FormLabel>
+                      <FormControl>
+                        <Input
+                          {...field}
+                          type='number'
+                          min={0}
+                          max={32}
+                          step={1}
+                          disabled={isSubmitting}
+                          onChange={({ target }) =>
+                            field.onChange(
+                              target.value ? target.valueAsNumber : ''
+                            )
+                          }
+                        />
+                      </FormControl>
+                      <FormDescription>
+                        {t(
+                          'Use 0 for the system default or 1–32 for a custom limit. All API keys and models on this account share the limit. System queue and resource limits still apply.'
+                        )}
+                      </FormDescription>
                       <FormMessage />
                     </FormItem>
                   )}

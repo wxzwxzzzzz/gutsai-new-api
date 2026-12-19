@@ -24,8 +24,6 @@ const queueMode = z.enum(['off', 'observe', 'enforce'])
 export const requestQueueSnapshot = z.object({
   config: z.object({
     mode: queueMode.default('off'),
-    groups: z.array(z.string()).default([]),
-    channel_ids: z.array(z.number()).default([]),
     medium_mib: z.number().default(8),
     large_mib: z.number().default(64),
     max_concurrent: z.number().default(2),
@@ -45,7 +43,6 @@ export const requestQueueSnapshot = z.object({
     average_wait_ms: z.number(),
     available_mib: z.number(),
     effective_limit: z.number(),
-    bypassed: z.number(),
     normal: z.number(),
     medium: z.number(),
     large: z.number(),
@@ -66,13 +63,7 @@ export function queueModeLabels(t: TFunction) {
   }
 }
 
-// Only a blank list means no entries. Keep empty items for validation.
-function queueEntries(text: string): string[] {
-  return text.trim() ? text.split(',').map((item) => item.trim()) : []
-}
-
 export function createQueueFormSchema(t: TFunction) {
-  const encoder = new TextEncoder()
   const whole = t('Enter a whole number')
   const integer = (max: number, min = 1) => {
     const range = t('Allowed range: {{min}} to {{max}}', { min, max })
@@ -81,8 +72,6 @@ export function createQueueFormSchema(t: TFunction) {
   return z
     .object({
       mode: queueMode,
-      groups: z.string(),
-      channel_ids: z.string(),
       medium_mib: integer(1023),
       large_mib: integer(1024, 2),
       max_concurrent: integer(32),
@@ -92,45 +81,6 @@ export function createQueueFormSchema(t: TFunction) {
       memory_guard: z.boolean(),
     })
     .superRefine((values, ctx) => {
-      const groups = queueEntries(values.groups)
-      const ids = queueEntries(values.channel_ids)
-      const required = values.mode !== 'off'
-      if (
-        (required && !groups.length) ||
-        groups.length > 64 ||
-        new Set(groups).size !== groups.length ||
-        groups.some(
-          (name) =>
-            !name ||
-            name.toLowerCase() === 'auto' ||
-            /[*\p{Cc}]/u.test(name) ||
-            encoder.encode(name).length > 192
-        )
-      ) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['groups'],
-          message: t(
-            'Enter 1–64 unique group names, up to 192 bytes each. No auto, * or empty entries.'
-          ),
-        })
-      }
-      if (
-        (required && !ids.length) ||
-        ids.length > 64 ||
-        ids.some(
-          (id) => !/^\d+$/.test(id) || Number(id) < 1 || Number(id) > 2147483647
-        ) ||
-        new Set(ids.map(Number)).size !== ids.length
-      ) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['channel_ids'],
-          message: t(
-            'Enter 1–64 unique channel IDs, each an integer from 1 to 2147483647.'
-          ),
-        })
-      }
       if (values.medium_mib >= values.large_mib) {
         ctx.addIssue({
           code: 'custom',
@@ -142,26 +92,10 @@ export function createQueueFormSchema(t: TFunction) {
         ctx.addIssue({
           code: 'custom',
           path: ['per_user'],
-          message: t('Per-user concurrency cannot exceed global concurrency.'),
+          message: t(
+            'Default per-user concurrency cannot exceed global concurrency.'
+          ),
         })
       }
     })
-}
-
-type QueueFormValues = z.infer<ReturnType<typeof createQueueFormSchema>>
-
-export function queueFormValues(config: RequestQueueConfig): QueueFormValues {
-  return {
-    ...config,
-    groups: config.groups.join(', '),
-    channel_ids: config.channel_ids.join(', '),
-  }
-}
-
-export function queueConfig(values: QueueFormValues): RequestQueueConfig {
-  return {
-    ...values,
-    groups: queueEntries(values.groups),
-    channel_ids: queueEntries(values.channel_ids).map(Number),
-  }
 }

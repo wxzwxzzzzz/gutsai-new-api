@@ -45,8 +45,6 @@ import { useResetForm } from '../hooks/use-reset-form'
 import { useUpdateOption } from '../hooks/use-update-option'
 import {
   createQueueFormSchema,
-  queueConfig,
-  queueFormValues,
   queueModeLabels,
   type RequestQueueConfig,
 } from './lib/request-queue'
@@ -61,43 +59,41 @@ export function RequestQueueForm(props: RequestQueueFormProps) {
   const id = useId()
   const update = useUpdateOption()
   const schema = useMemo(() => createQueueFormSchema(t), [t])
-  const defaults = useMemo(() => queueFormValues(props.config), [props.config])
   const form = useForm({
     resolver: zodResolver(schema),
-    defaultValues: defaults,
+    defaultValues: props.config,
   })
   const { isDirty } = form.formState
   const saving = update.isPending
-  const enabled = useWatch({ control: form.control, name: 'mode' }) !== 'off'
+  const globalLimit = useWatch({
+    control: form.control,
+    name: 'max_concurrent',
+  })
+  const perUserMax = schema.shape.max_concurrent.safeParse(globalLimit).data
   // The option is atomic: never mix a refreshed config into a pending draft.
-  useResetForm(form, isDirty || saving ? undefined : defaults)
+  useResetForm(form, isDirty || saving ? undefined : props.config)
 
-  const save = form.handleSubmit((values) => {
+  const save = form.handleSubmit((config) => {
     if (!isDirty || saving) return
-    const config = queueConfig(values)
     update.mutate(
       { key: 'RequestQueueConfig', value: JSON.stringify(config) },
       {
         onSuccess: (result) => {
           if (!result.success) return
-          form.reset(queueFormValues(config))
+          form.reset(config)
           props.onSaved(config)
         },
       }
     )
   })
 
-  const lists = [
-    ['groups', t('Dedicated groups')],
-    ['channel_ids', t('Allowed Sub2API channel IDs')],
-  ] as const
   const limits = [
-    ['medium_mib', t('Medium threshold (MiB)'), 'large_mib'],
-    ['large_mib', t('Large threshold (MiB)')],
-    ['max_concurrent', t('Global concurrency'), 'per_user'],
-    ['per_user', t('Per-user concurrency')],
-    ['max_waiting', t('Max queued requests')],
-    ['wait_seconds', t('Max wait (seconds)')],
+    ['max_concurrent', t('Global concurrency'), 'limits', 'per_user'],
+    ['per_user', t('Default per-user concurrency'), 'limits'],
+    ['max_waiting', t('Max waiting requests (total)'), 'waiting'],
+    ['wait_seconds', t('Max wait (seconds)'), 'waiting'],
+    ['medium_mib', t('Medium threshold (MiB)'), 'budget', 'large_mib'],
+    ['large_mib', t('Large threshold (MiB)'), 'budget'],
   ] as const
 
   return (
@@ -105,7 +101,7 @@ export function RequestQueueForm(props: RequestQueueFormProps) {
       <SettingsForm noValidate onSubmit={save} className='items-start gap-y-4'>
         <SettingsPageFormActions
           onSave={save}
-          onReset={() => form.reset(defaults)}
+          onReset={() => form.reset(props.config)}
           isSaving={saving}
           isSaveDisabled={!isDirty}
           isResetDisabled={!isDirty}
@@ -114,7 +110,6 @@ export function RequestQueueForm(props: RequestQueueFormProps) {
         <FormField
           control={form.control}
           name='mode'
-          rules={{ deps: ['groups', 'channel_ids'] }}
           render={({ field }) => (
             <FormItem data-settings-form-span='full'>
               <div className='flex flex-wrap items-center gap-x-6 gap-y-3'>
@@ -142,40 +137,14 @@ export function RequestQueueForm(props: RequestQueueFormProps) {
               </div>
               <FormDescription className='text-xs'>
                 {t(
-                  'Only POST /v1/responses is eligible. Mixed groups bypass the queue.'
-                )}{' '}
-                {t(
-                  'Compressed requests and requests of unknown size use the large queue.'
+                  'In Enforce mode, model calls and model task submissions from all accounts share one fair queue. Non-model requests never queue.'
                 )}
               </FormDescription>
             </FormItem>
           )}
         />
-        {lists.map(([name, label]) => (
-          <FormField
-            key={name}
-            control={form.control}
-            name={name}
-            render={({ field }) => (
-              <FormItem>
-                <FormLabel required={enabled}>{label}</FormLabel>
-                <FormControl>
-                  <Input
-                    {...field}
-                    disabled={saving}
-                    required={enabled}
-                    placeholder={t('Separate several values with commas')}
-                    autoComplete='off'
-                    spellCheck={false}
-                  />
-                </FormControl>
-                <FormMessage />
-              </FormItem>
-            )}
-          />
-        ))}
         <SettingsFormGrid className='grid-cols-2 items-start gap-4 lg:grid-flow-col lg:grid-cols-3 lg:grid-rows-[auto_auto]'>
-          {limits.map(([name, label, deps]) => (
+          {limits.map(([name, label, hint, deps]) => (
             <FormField
               key={name}
               name={name}
@@ -184,12 +153,16 @@ export function RequestQueueForm(props: RequestQueueFormProps) {
               render={({ field }) => (
                 <FormItem>
                   <FormLabel className='leading-snug'>{label}</FormLabel>
-                  <FormControl describedBy={`${id}-limits`}>
+                  <FormControl describedBy={`${id}-${hint}`}>
                     <Input
                       {...field}
                       type='number'
                       min={schema.shape[name].minValue ?? undefined}
-                      max={schema.shape[name].maxValue ?? undefined}
+                      max={
+                        name === 'per_user' && perUserMax !== undefined
+                          ? perUserMax
+                          : (schema.shape[name].maxValue ?? undefined)
+                      }
                       step={1}
                       disabled={saving}
                       onChange={({ target }) =>
@@ -203,21 +176,32 @@ export function RequestQueueForm(props: RequestQueueFormProps) {
             />
           ))}
         </SettingsFormGrid>
-        <p id={`${id}-limits`} className='text-muted-foreground text-xs'>
-          {t(
-            'Medium and large queues have separate concurrency and waiting limits.'
-          )}{' '}
-          {t(
-            'Limits apply per instance, not across the cluster. Queue timeouts may return HTTP 503.'
-          )}
-        </p>
+        <SettingsFormGrid className='text-muted-foreground gap-2 text-xs lg:grid-cols-3 lg:gap-4'>
+          <p id={`${id}-limits`}>
+            {t(
+              'Concurrency and waiting limits apply across all request sizes. Each user’s limit covers all their API keys and models.'
+            )}
+          </p>
+          <p id={`${id}-waiting`}>
+            {t(
+              'Limits apply per instance, not across the cluster. Queue timeouts may return HTTP 503.'
+            )}
+          </p>
+          <p id={`${id}-budget`}>
+            {t(
+              'Medium requests have a memory budget. Large requests and requests of unknown size share a separate budget.'
+            )}
+          </p>
+        </SettingsFormGrid>
         <FormField
           control={form.control}
           name='memory_guard'
           render={({ field }) => (
             <SettingsSwitchField
               controlId={`${id}-memory`}
-              label={t('Reduce large request concurrency when memory is low')}
+              label={t(
+                'Reduce concurrency for large and unknown-size requests when memory is low'
+              )}
               description={t(
                 'Memory protection uses this host and the New API container, not a separate upstream container.'
               )}

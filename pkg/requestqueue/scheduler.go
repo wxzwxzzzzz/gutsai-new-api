@@ -36,7 +36,6 @@ type Stats struct {
 	AverageWaitMS  float64 `json:"average_wait_ms"`
 	AvailableMiB   int     `json:"available_mib"`
 	EffectiveLimit int     `json:"effective_limit"`
-	Bypassed       int64   `json:"bypassed"`
 	Normal         int     `json:"normal"`
 	Medium         int     `json:"medium"`
 	Large          int     `json:"large"`
@@ -55,6 +54,8 @@ type Scheduler struct {
 	medium     lane
 	large      lane
 	active     userCounts
+	order      []int // each waiting user once; rotate after a successful turn
+	queues     map[int][]*waiter
 	stats      Stats
 	waited     int64
 }
@@ -68,21 +69,17 @@ func (c userCounts) add(id, delta int) {
 	}
 }
 
-// Each lane has independent slots, bytes, per-user limits and waiting room.
-// order contains each waiting user once. Only the head of their FIFO can run.
+// Only resource budgets are per size class. Slots, waiting room and the
+// per-account cap all belong to the scheduler, not to an individual lane.
 type lane struct {
-	budget, used   int64
-	limit, perUser int
-	active         userCounts
-	inFlight       int
-	waiting        int
-	order          []int
-	queues         map[int][]*waiter
+	budget, used    int64
+	limit, inFlight int
 }
 
 type waiter struct {
-	bytes int64
-	wake  chan struct{}
+	permit *Permit
+	limit  int
+	wake   chan struct{}
 }
 
 // Permit is owned by one admitted request. Release it when the request ends.
@@ -101,43 +98,38 @@ func New(cfg Config) *Scheduler {
 		guardLimit: 1,
 		stats:      Stats{AvailableMiB: -1},
 		active:     make(userCounts),
-		medium:     lane{budget: mediumBudget, active: make(userCounts), queues: make(map[int][]*waiter)},
-		large:      lane{budget: largeBudget, active: make(userCounts), queues: make(map[int][]*waiter)},
+		queues:     make(map[int][]*waiter),
+		medium:     lane{budget: mediumBudget},
+		large:      lane{budget: largeBudget},
 	}
 	s.Configure(cfg)
 	return s
 }
 
-// Config returns a snapshot. Groups and ChannelIDs are shared, immutable slices;
-// callers must not modify them. They remain valid across Configure calls.
+// Config returns an immutable snapshot.
 func (s *Scheduler) Config() Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.cfg
 }
 
-// Configure invalidates old routing decisions without turning the backlog into
+// Configure invalidates old admission decisions without turning the backlog into
 // a burst of unguarded traffic. Already admitted requests keep their charges.
 func (s *Scheduler) Configure(cfg Config) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.changed != nil {
-		if s.cfg.Equal(cfg) {
+		if s.cfg == cfg {
 			return
 		}
 		close(s.changed)
 	}
 	s.changed = make(chan struct{})
-	cfg.Groups = slices.Clone(cfg.Groups)
-	cfg.ChannelIDs = slices.Clone(cfg.ChannelIDs)
 	s.cfg = cfg
-	for _, l := range []*lane{&s.medium, &s.large} {
-		l.limit = cfg.MaxConcurrent
-		l.perUser = max(1, cfg.PerUser)
-		l.waiting = 0
-		l.order = nil
-		clear(l.queues)
-	}
+	s.medium.limit, s.large.limit = cfg.MaxConcurrent, cfg.MaxConcurrent
+	s.stats.Waiting = 0
+	s.order = nil
+	clear(s.queues)
 	if cfg.MemoryGuard {
 		s.large.limit = min(cfg.MaxConcurrent, s.guardLimit)
 	}
@@ -164,8 +156,10 @@ func (s *Scheduler) SetAvailableMiB(mib int) {
 	if s.cfg.MemoryGuard {
 		previous := s.large.limit
 		s.large.limit = min(s.cfg.MaxConcurrent, limit)
-		if s.large.limit > previous {
-			s.large.wakeNext()
+		// A downshift may change the next eligible head from a large
+		// upload to a normal one before a previously woken waiter runs.
+		if s.large.limit != previous {
+			s.wakeNext()
 		}
 	}
 }
@@ -174,19 +168,19 @@ func (s *Scheduler) SetAvailableMiB(mib int) {
 // unknown requests. A negative size is always treated as unknown. The caller
 // must release every successful permit, even if ctx is subsequently cancelled.
 func (s *Scheduler) Acquire(ctx context.Context, userID int, class string, size int64) (*Permit, error) {
-	return s.acquire(ctx, userID, class, size, nil)
+	return s.acquire(ctx, userID, 0, class, size, nil)
 }
 
-// AcquireIfCurrent checks the snapshot used for routing and classification in
+// AcquireIfCurrent checks the snapshot used for classification in
 // the same critical section that admits or enqueues the request.
-func (s *Scheduler) AcquireIfCurrent(ctx context.Context, userID int, class string, size int64, expected Config) (*Permit, error) {
-	return s.acquire(ctx, userID, class, size, &expected)
+func (s *Scheduler) AcquireIfCurrent(ctx context.Context, userID, userLimit int, class string, size int64, expected Config) (*Permit, error) {
+	return s.acquire(ctx, userID, userLimit, class, size, &expected)
 }
 
-func (s *Scheduler) acquire(ctx context.Context, userID int, class string, size int64, expected *Config) (*Permit, error) {
+func (s *Scheduler) acquire(ctx context.Context, userID, userLimit int, class string, size int64, expected *Config) (*Permit, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if expected != nil && !s.cfg.Equal(*expected) {
+	if expected != nil && s.cfg != *expected {
 		s.stats.Rejected++
 		return nil, ErrReconfigured
 	}
@@ -206,7 +200,7 @@ func (s *Scheduler) acquire(ctx context.Context, userID int, class string, size 
 	var l *lane
 	switch class {
 	case "normal":
-		// Count in-flight requests without consuming either lane.
+		// Still consumes system and user slots, but no additional byte budget.
 	case "medium":
 		l = &s.medium
 	case "large":
@@ -222,10 +216,10 @@ func (s *Scheduler) acquire(ctx context.Context, userID int, class string, size 
 		// requests can therefore run alone without overflowing the sum.
 		size = min(l.budget, max(1, size))
 	}
-	var wait time.Duration
-	if l != nil && s.cfg.Mode == "enforce" {
+	p := &Permit{s: s, lane: l, user: userID, size: size, class: class}
+	if s.cfg.Mode == "enforce" {
 		var err error
-		wait, err = s.waitLocked(ctx, l, userID, size)
+		p.Wait, err = s.waitLocked(ctx, p, s.userLimit(userLimit))
 		if err != nil {
 			switch err {
 			case ErrTimeout:
@@ -238,35 +232,78 @@ func (s *Scheduler) acquire(ctx context.Context, userID int, class string, size 
 			return nil, err
 		}
 	}
-	p := &Permit{Wait: wait, s: s, lane: l, user: userID, size: size, class: class}
 	s.changeActive(p, 1)
 	s.stats.Admitted++
-	if wait > 0 {
+	if p.Wait > 0 {
 		s.waited++
-		s.stats.AverageWaitMS += (float64(wait)/float64(time.Millisecond) - s.stats.AverageWaitMS) / float64(s.waited)
+		s.stats.AverageWaitMS += (float64(p.Wait)/float64(time.Millisecond) - s.stats.AverageWaitMS) / float64(s.waited)
 	}
 	return p, nil
 }
 
-func (l *lane) fits(size int64) bool {
-	return l.inFlight < l.limit && size <= l.budget-l.used
+func (s *Scheduler) userLimit(override int) int {
+	if override < 1 || override > 32 {
+		return s.cfg.PerUser
+	}
+	return override
 }
 
-// Skip users at their concurrency cap, but don't let a stream of smaller
-// requests take the bytes needed by the next user's oversized head.
-func (l *lane) head() *waiter {
-	for _, id := range l.order {
-		if l.active[id] < l.perUser {
-			return l.queues[id][0]
+// UpdateUserLimit applies an admin change to requests already waiting in this
+// process. Running streams are never interrupted. No idle user state is kept.
+func (s *Scheduler) UpdateUserLimit(id, override int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, w := range s.queues[id] {
+		w.limit = s.userLimit(override)
+	}
+	s.wakeNext()
+}
+
+// WithinUserLimit checks the latest limit after waiting, including edits
+// from another instance. The permit already counts toward this user's total.
+func (p *Permit) WithinUserLimit(override int) bool {
+	s := p.s
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.active[p.user] <= s.userLimit(override)
+}
+
+// Return the first eligible FIFO head in round-robin order. A capped user
+// cannot strand other users. A byte-starved head reserves its own class's
+// turn, but must not freeze unrelated traffic when the memory guard pauses it.
+// A new arrival, if supplied, is always considered last.
+func (s *Scheduler) next(arrival *waiter) *waiter {
+	if s.stats.Active >= s.cfg.MaxConcurrent {
+		return nil
+	}
+	blocked := make(map[*lane]bool, 2)
+	for i := range len(s.order) + 1 {
+		w := arrival
+		if i < len(s.order) {
+			w = s.queues[s.order[i]][0]
+		} else if w == nil || len(s.queues[w.permit.user]) > 0 {
+			return nil
 		}
+		p := w.permit
+		if s.active[p.user] >= w.limit {
+			continue
+		}
+		if l := p.lane; l != nil && (blocked[l] || l.inFlight >= l.limit || p.size > l.budget-l.used) {
+			blocked[l] = true
+			continue
+		}
+		return w
 	}
 	return nil
 }
 
 // A wake is a hint, never a reservation. The receiving goroutine rechecks its
 // turn, deadline and capacity under the lock before charging a single byte.
-func (l *lane) wakeNext() {
-	if w := l.head(); w != nil && l.fits(w.bytes) {
+func (s *Scheduler) wakeNext() {
+	if s.stats.Waiting == 0 {
+		return
+	}
+	if w := s.next(nil); w != nil {
 		select {
 		case w.wake <- struct{}{}:
 		default:
@@ -275,24 +312,25 @@ func (l *lane) wakeNext() {
 }
 
 // waitLocked returns with the lock held, including on cancellation or timeout.
-func (s *Scheduler) waitLocked(ctx context.Context, l *lane, id int, size int64) (time.Duration, error) {
-	// New arrivals may pass queued users only if all of them are at their cap.
-	if l.fits(size) && l.active[id] < l.perUser && l.head() == nil {
+func (s *Scheduler) waitLocked(ctx context.Context, p *Permit, limit int) (time.Duration, error) {
+	w := &waiter{permit: p, limit: limit}
+	if s.next(w) == w {
 		return 0, nil
 	}
-	if l.waiting >= s.cfg.MaxWaiting {
+	if s.stats.Waiting >= s.cfg.MaxWaiting {
 		return 0, ErrFull
 	}
-	// Reserve space for at least one other user whenever the lane has room.
-	if len(l.queues[id]) >= (s.cfg.MaxWaiting+1)/2 {
+	id := p.user
+	// Reserve space for at least one other user whenever the queue has room.
+	if len(s.queues[id]) >= (s.cfg.MaxWaiting+1)/2 {
 		return 0, ErrUserFull
 	}
-	w := &waiter{bytes: size, wake: make(chan struct{}, 1)}
-	if len(l.queues[id]) == 0 {
-		l.order = append(l.order, id)
+	w.wake = make(chan struct{}, 1)
+	if len(s.queues[id]) == 0 {
+		s.order = append(s.order, id)
 	}
-	l.queues[id] = append(l.queues[id], w)
-	l.waiting++
+	s.queues[id] = append(s.queues[id], w)
+	s.stats.Waiting++
 	changed := s.changed
 	timeout := time.Duration(s.cfg.WaitSeconds) * time.Second
 	start := time.Now()
@@ -319,13 +357,13 @@ func (s *Scheduler) waitLocked(ctx context.Context, l *lane, id int, size int64)
 		if err == nil && elapsed >= timeout {
 			err = ErrTimeout
 		}
-		if err == nil && (l.head() != w || !l.fits(size)) {
+		if err == nil && s.next(nil) != w {
 			continue
 		}
 
-		l.dequeue(id, w, err == nil)
+		s.dequeue(id, w, err == nil)
 		if err != nil {
-			l.wakeNext()
+			s.wakeNext()
 			return 0, err
 		}
 		// Callers use Wait to distinguish queued admissions for revalidation,
@@ -336,23 +374,23 @@ func (s *Scheduler) waitLocked(ctx context.Context, l *lane, id int, size int64)
 
 // Only successful admission consumes the user's round-robin turn. A cancelled
 // waiter may be anywhere in its FIFO and must not penalize its siblings.
-func (l *lane) dequeue(id int, w *waiter, admitted bool) {
-	q := l.queues[id]
+func (s *Scheduler) dequeue(id int, w *waiter, admitted bool) {
+	q := s.queues[id]
 	i := slices.Index(q, w)
 	q = slices.Delete(q, i, i+1)
-	l.waiting--
+	s.stats.Waiting--
 	if len(q) == 0 {
-		delete(l.queues, id)
+		delete(s.queues, id)
 	} else {
-		l.queues[id] = q
+		s.queues[id] = q
 		if !admitted {
 			return
 		}
 	}
-	i = slices.Index(l.order, id)
-	l.order = slices.Delete(l.order, i, i+1)
+	i = slices.Index(s.order, id)
+	s.order = slices.Delete(s.order, i, i+1)
 	if len(q) != 0 {
-		l.order = append(l.order, id)
+		s.order = append(s.order, id)
 	}
 }
 
@@ -372,9 +410,8 @@ func (s *Scheduler) changeActive(p *Permit, delta int) {
 	if l := p.lane; l != nil {
 		l.inFlight += delta
 		l.used += int64(delta) * p.size
-		l.active.add(p.user, delta)
-		l.wakeNext()
 	}
+	s.wakeNext()
 }
 
 // Release is safe to call more than once, including from concurrent paths.
@@ -389,15 +426,6 @@ func (p *Permit) Release() {
 	})
 }
 
-// Bypass records a routing bypass without creating an active request.
-func (s *Scheduler) Bypass() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.cfg.Mode != "off" {
-		s.stats.Bypassed++
-	}
-}
-
 func (s *Scheduler) Stats() Stats { return s.Snapshot().Stats }
 
 // Snapshot captures limits and utilization under the same configuration.
@@ -406,13 +434,7 @@ func (s *Scheduler) Snapshot() Snapshot {
 	defer s.mu.RUnlock()
 	out := s.stats
 	out.EffectiveLimit = s.large.limit
-	out.Waiting = s.medium.waiting + s.large.waiting
-	out.WaitingUsers = len(s.large.queues)
-	for id := range s.medium.queues {
-		if _, exists := s.large.queues[id]; !exists {
-			out.WaitingUsers++
-		}
-	}
+	out.WaitingUsers = len(s.queues)
 	for id, count := range s.active {
 		if count > out.TopActive || (count == out.TopActive && id < out.TopUserID) {
 			out.TopUserID, out.TopActive = id, count

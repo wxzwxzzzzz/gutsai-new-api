@@ -244,3 +244,40 @@ func TestUserAuthVersionFenceAndCommittedFloorAreMonotonic(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "5", committed)
 }
+
+func TestRequestQueueUserCacheUpgradeAndRefresh(t *testing.T) {
+	truncateTables(t)
+	server := useUserCacheMiniRedis(t)
+	user := User{Username: "queue-cache", Group: "default", Quota: 100, AuthVersion: 1, RequestQueueConcurrency: 4}
+	require.NoError(t, DB.Create(&user).Error)
+	require.NoError(t, populateUserCache(user))
+	key := getUserCacheKey(user.Id)
+	assert.Positive(t, server.TTL(key))
+	require.NoError(t, cacheIncrUserQuota(user.Id, 5))
+	server.HSet(key, "CacheSchema", "2")
+	server.HDel(key, "RequestQueueConcurrency")
+	_, err := cacheGetUserBase(user.Id)
+	require.Error(t, err)
+	_, err = GetUserCache(user.Id)
+	require.NoError(t, err)
+	cached, err := cacheGetUserBase(user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 4, cached.RequestQueueConcurrency)
+	assert.Equal(t, 105, cached.Quota)
+	server.HSet(key, "RequestQueueConcurrency", "32")
+	_, err = cacheGetUserBase(user.Id)
+	require.Error(t, err, "the account limit is part of the authenticated cache")
+	// Neither an out-of-date profile nor a self-service patch may change the cap.
+	stale := User{Id: user.Id, DisplayName: "Renamed", RequestQueueConcurrency: 31}
+	require.NoError(t, stale.Update(false))
+	cached, err = cacheGetUserBase(user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 4, cached.RequestQueueConcurrency)
+	require.NoError(t, DB.Model(&user).Update("request_queue_concurrency", 0).Error)
+	require.NoError(t, PublishUserAuthCache(user.Id))
+	cached, err = cacheGetUserBase(user.Id)
+	require.NoError(t, err)
+	assert.Zero(t, cached.RequestQueueConcurrency)
+	assert.Equal(t, 105, cached.Quota)
+	assert.Positive(t, server.TTL(key))
+}

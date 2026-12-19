@@ -60,7 +60,6 @@ function snapshot(
             average_wait_ms: 42.25,
             available_mib: -1,
             effective_limit: 0,
-            bypassed: 58,
             normal: 4,
             medium: 3,
             large: 2,
@@ -102,9 +101,10 @@ function renderQueue() {
   return { user: userEvent.setup(), unmount: view.unmount }
 }
 
-const groups = () => screen.getByRole('textbox', { name: /Dedicated groups/ })
-const channels = () =>
-  screen.getByRole('textbox', { name: /Allowed Sub2API channel IDs/ })
+const globalLimit = () =>
+  screen.getByRole('spinbutton', { name: 'Global concurrency' })
+const perUser = () =>
+  screen.getByRole('spinbutton', { name: 'Default per-user concurrency' })
 const save = () => screen.getByRole('button', { name: 'Save Changes' })
 const refresh = () => screen.getByRole('button', { name: 'Refresh' })
 
@@ -135,24 +135,41 @@ describe('request queue settings', () => {
     expect(save()).toBeDisabled()
   })
 
-  it('explains the separate queue limits and the scope of memory protection on their controls', async () => {
+  it('describes a single fair queue and distinguishes the memory budgets from concurrency limits', async () => {
     vi.spyOn(api, 'get').mockResolvedValue(snapshot())
     renderQueue()
-    const concurrency = await screen.findByRole('spinbutton', {
-      name: 'Global concurrency',
-    })
-    expect(concurrency).toHaveAccessibleDescription(
-      /Medium and large queues have separate concurrency and waiting limits\./
+    const modes = await screen.findByRole('radiogroup', { name: 'Mode' })
+    expect(modes).toHaveAccessibleDescription(
+      /all accounts share one fair queue/i
+    )
+    expect(modes).toHaveAccessibleDescription(/Non-model requests never queue/)
+    expect(globalLimit()).toHaveAccessibleDescription(
+      /across all request sizes/
+    )
+    expect(perUser()).toHaveAccessibleDescription(
+      /all their API keys and models/
+    )
+    expect(screen.getByLabelText('Max waiting requests (total)')).toHaveValue(
+      10
     )
     expect(
-      screen.getByRole('switch', { name: /Reduce large request/ })
+      screen.getByLabelText('Medium threshold (MiB)')
+    ).toHaveAccessibleDescription(/memory budget/)
+    expect(
+      screen.getByRole('switch', {
+        name: /Reduce concurrency for large and unknown-size/,
+      })
     ).toHaveAccessibleDescription(
       'Memory protection uses this host and the New API container, not a separate upstream container.'
     )
   })
 
-  it('requires both lists in observe mode and saves the normalized option once with defaults', async () => {
-    const get = vi.spyOn(api, 'get').mockResolvedValueOnce(snapshot())
+  it('accepts an old snapshot without showing routing or bypass controls and saves only the eight current options', async () => {
+    const legacy = snapshot()
+    const requestQueue = legacy.data.data.request_queue
+    Object.assign(requestQueue.config, { groups: ['old'], channel_ids: [42] })
+    Object.assign(requestQueue.stats, { bypassed: 58 })
+    const get = vi.spyOn(api, 'get').mockResolvedValueOnce(legacy)
     const put = vi
       .spyOn(api, 'put')
       .mockResolvedValue({ data: { success: true } })
@@ -162,19 +179,10 @@ describe('request queue settings', () => {
     expect(
       screen.getByRole('radio', { name: 'Observe (no queue)' })
     ).toBeChecked()
-    expect(groups()).toBeRequired()
-    await user.click(save())
-    await waitFor(() => expect(groups()).toBeInvalid())
-    expect(channels()).toBeInvalid()
-    expect(groups()).toHaveAttribute('aria-invalid', 'true')
-    expect(channels()).toHaveAttribute('aria-invalid', 'true')
-    expect(put).not.toHaveBeenCalled()
-    await user.type(groups(), '  pro, team ')
-    await user.type(channels(), ' 1, 42 ')
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+    expect(screen.queryByText('Bypassed')).not.toBeInTheDocument()
     const config: RequestQueueConfig = {
       mode: 'observe',
-      groups: ['pro', 'team'],
-      channel_ids: [1, 42],
       medium_mib: 8,
       large_mib: 64,
       max_concurrent: 2,
@@ -190,9 +198,10 @@ describe('request queue settings', () => {
       key: 'RequestQueueConfig',
       value: JSON.stringify(config),
     })
-    expect(groups()).toHaveValue('pro, team')
     expect(
-      screen.getByRole('definition', { name: 'Effective concurrency (large)' })
+      screen.getByRole('definition', {
+        name: 'Effective concurrency (large/unknown)',
+      })
     ).toHaveTextContent('—')
     expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument()
   })
@@ -205,9 +214,11 @@ describe('request queue settings', () => {
     const { user } = renderQueue()
     const medium = await screen.findByLabelText('Medium threshold (MiB)')
     const large = screen.getByLabelText('Large threshold (MiB)')
-    const perUser = screen.getByLabelText('Per-user concurrency')
+    expect(globalLimit()).toHaveAttribute('min', '1')
+    expect(globalLimit()).toHaveAttribute('max', '32')
+    expect(perUser()).toHaveAttribute('max', '2')
     fireEvent.change(medium, { target: { value: '64' } })
-    fireEvent.change(perUser, { target: { value: '3' } })
+    fireEvent.change(perUser(), { target: { value: '3' } })
     await user.clear(screen.getByLabelText('Max wait (seconds)'))
     await user.click(save())
     expect(await screen.findByText('Enter a whole number')).toBeVisible()
@@ -215,14 +226,15 @@ describe('request queue settings', () => {
     await user.type(screen.getByLabelText('Max wait (seconds)'), '10')
     await user.click(save())
     await waitFor(() => expect(large).toBeInvalid())
-    expect(perUser).toBeInvalid()
+    expect(perUser()).toHaveAttribute('aria-invalid', 'true')
     expect(put).not.toHaveBeenCalled()
     fireEvent.change(medium, { target: { value: '12' } })
-    fireEvent.change(screen.getByLabelText('Global concurrency'), {
+    fireEvent.change(globalLimit(), {
       target: { value: '5' },
     })
     await waitFor(() => expect(large).toBeValid())
-    expect(perUser).toBeValid()
+    expect(perUser()).toBeValid()
+    expect(perUser()).toHaveAttribute('max', '5')
   })
 
   it('refreshes the running mode and metrics without mixing new server values into the draft until reset', async () => {
@@ -232,8 +244,8 @@ describe('request queue settings', () => {
         snapshot(
           {
             mode: 'enforce',
-            groups: ['server'],
-            channel_ids: [98],
+            max_concurrent: 9,
+            per_user: 4,
             medium_mib: 22,
             memory_guard: false,
           },
@@ -252,9 +264,11 @@ describe('request queue settings', () => {
       current.getByRole('definition', { name: 'Available memory' })
     ).toHaveTextContent('Unknown')
     expect(
-      current.getByRole('definition', { name: 'Effective concurrency (large)' })
+      current.getByRole('definition', {
+        name: 'Effective concurrency (large/unknown)',
+      })
     ).toHaveTextContent('—')
-    const inFlight = within(current.getByLabelText('In flight'))
+    const inFlight = within(current.getByLabelText('Running by size'))
     expect(
       inFlight.getByRole('definition', { name: 'Normal' })
     ).toHaveTextContent('4')
@@ -267,22 +281,25 @@ describe('request queue settings', () => {
     expect(
       inFlight.getByRole('definition', { name: 'Unknown' })
     ).toHaveTextContent('1')
-    await user.type(groups(), 'draft, ')
+    await user.clear(globalLimit())
+    await user.type(globalLimit(), '6')
     await user.click(refresh())
     expect(await current.findByText('4,096 MiB')).toBeVisible()
     expect(current.getByText('Enforce')).toBeVisible()
     expect(
-      current.getByRole('definition', { name: 'Effective concurrency (large)' })
+      current.getByRole('definition', {
+        name: 'Effective concurrency (large/unknown)',
+      })
     ).toHaveTextContent('0')
     expect(current.queryByText('#2035 (2 active)')).not.toBeInTheDocument()
-    expect(groups()).toHaveValue('draft, ')
-    expect(channels()).toHaveValue('')
+    expect(globalLimit()).toHaveValue(6)
+    expect(perUser()).toHaveValue(1)
     expect(screen.getByLabelText('Medium threshold (MiB)')).toHaveValue(8)
     expect(screen.getByRole('radio', { name: 'Off' })).toBeChecked()
     expect(screen.getByText('Unsaved changes')).toBeVisible()
     await user.click(screen.getByRole('button', { name: 'Reset' }))
-    expect(groups()).toHaveValue('server')
-    expect(channels()).toHaveValue('98')
+    expect(globalLimit()).toHaveValue(9)
+    expect(perUser()).toHaveValue(4)
     expect(screen.getByLabelText('Medium threshold (MiB)')).toHaveValue(22)
     expect(screen.getByRole('radio', { name: 'Enforce' })).toBeChecked()
     expect(save()).toBeDisabled()
@@ -291,10 +308,11 @@ describe('request queue settings', () => {
   it('reformats metrics across languages without grouping the user ID or discarding edits', async () => {
     vi.spyOn(api, 'get').mockResolvedValue(snapshot())
     const { user } = renderQueue()
-    await user.type(
-      await screen.findByRole('textbox', { name: /Dedicated groups/ }),
-      'draft'
-    )
+    const limit = await screen.findByRole('spinbutton', {
+      name: 'Global concurrency',
+    })
+    await user.clear(limit)
+    await user.type(limit, '8')
     const counts = {
       zhCN: '1,294',
       zhTW: '1,294',
@@ -316,7 +334,7 @@ describe('request queue settings', () => {
         screen.getByRole('definition', { name: 'Most active user' })
       ).toHaveTextContent('#2035')
     }
-    expect(groups()).toHaveValue('draft')
+    expect(globalLimit()).toHaveValue(8)
   })
 
   it('polls only when enabled and retains edits across refresh errors and recovery', async () => {
@@ -328,13 +346,14 @@ describe('request queue settings', () => {
         data: { success: false, message: 'Unavailable' },
       })
       .mockResolvedValue(
-        snapshot({ groups: ['other'] }, { available_mib: 256 })
+        snapshot({ max_concurrent: 12 }, { available_mib: 256 })
       )
     const { user, unmount } = renderQueue()
     const toggle = await screen.findByRole('switch', {
       name: 'Auto refresh (5s)',
     })
-    await user.type(groups(), 'custom')
+    await user.clear(globalLimit())
+    await user.type(globalLimit(), '5')
     const tick = () =>
       act(async () => {
         await vi.advanceTimersByTimeAsync(5000)
@@ -344,12 +363,12 @@ describe('request queue settings', () => {
     await user.click(toggle)
     await tick()
     expect(await screen.findByRole('alert')).toHaveTextContent('Refresh failed')
-    expect(groups()).toHaveValue('custom')
+    expect(globalLimit()).toHaveValue(5)
     expect(screen.getByText('42.25 ms')).toBeVisible()
     await tick()
     expect(await screen.findByText('256 MiB')).toBeVisible()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-    expect(groups()).toHaveValue('custom')
+    expect(globalLimit()).toHaveValue(5)
     await user.click(toggle)
     await tick()
     expect(get).toHaveBeenCalledTimes(3)
@@ -364,8 +383,6 @@ describe('request queue settings', () => {
       .mockResolvedValueOnce(
         snapshot({
           mode: 'enforce',
-          groups: ['private'],
-          channel_ids: [2],
           memory_guard: false,
         })
       )
@@ -383,27 +400,27 @@ describe('request queue settings', () => {
       .mockResolvedValue({ data: { success: true } })
     const { user } = renderQueue()
     const guard = await screen.findByRole('switch', {
-      name: /Reduce large request/,
+      name: /Reduce concurrency for large and unknown-size/,
     })
     expect(guard).not.toBeChecked()
     await user.click(guard)
     await user.click(screen.getByRole('radio', { name: 'Off' }))
-    await user.clear(groups())
-    await user.clear(channels())
+    await user.clear(globalLimit())
+    await user.type(globalLimit(), '7')
     await user.click(save())
     expect(
       await screen.findByRole('button', { name: 'Saving...' })
     ).toBeDisabled()
-    expect(groups()).toBeDisabled()
+    expect(globalLimit()).toBeDisabled()
     rejectSave({ data: { success: false, message: 'Rejected setting' } })
     await waitFor(() => expect(save()).toBeEnabled())
     expect(guard).toBeChecked()
-    expect(groups()).toHaveValue('')
+    expect(globalLimit()).toHaveValue(7)
     expect(screen.getByText('Unsaved changes')).toBeVisible()
     await user.click(save())
     await waitFor(() => expect(put).toHaveBeenCalledTimes(2))
     expect(put.mock.calls[1][1]).toEqual(put.mock.calls[0][1])
     await waitFor(() => expect(save()).toBeDisabled())
-    expect(groups()).not.toBeRequired()
+    expect(globalLimit()).toBeEnabled()
   })
 })

@@ -45,6 +45,7 @@ export const userSchema = z.object({
   quota: z.number(),
   used_quota: z.number(),
   request_count: z.number(),
+  request_queue_concurrency: z.number().optional(),
   group: z.string(),
   aff_code: z.string().optional(),
   aff_count: z.number().optional(),
@@ -120,6 +121,7 @@ export interface SearchUsersParams {
 export interface UserFormData {
   username: string
   display_name: string
+  request_queue_concurrency: number
   password?: string
   role?: number // Only used when creating user
   quota?: number // Only used when updating user

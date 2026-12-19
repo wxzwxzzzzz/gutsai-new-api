@@ -19,6 +19,8 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/requestqueue"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -59,7 +61,7 @@ func TestRequestQueueResponses(t *testing.T) {
 	require.NoError(t, db.Create(&model.Ability{Group: user.Group, Model: "test", ChannelId: 1, Enabled: true}).Error)
 	previous, prevLimit := requestqueue.Default, constant.MaxRequestBodyMB
 	cfg := requestqueue.DefaultConfig()
-	cfg.Mode, cfg.Groups, cfg.ChannelIDs = "enforce", []string{user.Group}, []int{1}
+	cfg.Mode = "enforce"
 	cfg.MaxConcurrent, cfg.MaxWaiting, cfg.MemoryGuard = 1, 2, false
 	s := requestqueue.New(cfg)
 	requestqueue.Default, constant.MaxRequestBodyMB = s, 4
@@ -88,7 +90,7 @@ func TestRequestQueueResponses(t *testing.T) {
 	}
 	var forwarded atomic.Int32
 	engine := gin.New()
-	engine.Use(middleware.DecompressRequestMiddleware(), middleware.BodyStorageCleanup(), middleware.TokenAuth(), middleware.ModelRequestRateLimit(), middleware.ResponsesAdmission())
+	engine.Use(middleware.BodyStorageCleanup(), middleware.TokenAuth(), middleware.ModelRequestRateLimit(), middleware.ModelAdmission())
 	// The real dispatcher consumes the body before the simulated upstream.
 	relay := func(c *gin.Context) {
 		body, err := common.GetBodyStorage(c)
@@ -131,13 +133,12 @@ func TestRequestQueueResponses(t *testing.T) {
 		return blocker, probe, result
 	}
 
-	t.Run("ordinary requests pass; queued gzip is decoded once after admission", func(t *testing.T) {
+	t.Run("ordinary requests wait behind gzip; decode only after admission", func(t *testing.T) {
 		blocker, probe, done := waitForSlot(t, t.Context())
-		req, _ := makeRequest(t.Context(), false)
+		req, normal := makeRequest(t.Context(), false)
 		res := serve(req)
-		require.Equal(t, 200, res.Code)
-		assert.Contains(t, res.Body.String(), `"class":"normal"`)
-		assert.False(t, res.bounded)
+		require.Equal(t, 429, res.Code, "ordinary requests share the same user waiting room")
+		assert.False(t, normal.read.Load())
 		require.False(t, probe.read.Load())
 		blocker.Release()
 		res = <-done
@@ -264,23 +265,74 @@ func TestRequestQueueResponses(t *testing.T) {
 		assert.NotContains(t, res.Body.String(), "wait_ms")
 		assert.False(t, res.bounded)
 	})
-	t.Run("mixed group and compact path bypass but still decompress", func(t *testing.T) {
-		req, _ := makeRequest(t.Context(), true)
-		req.URL.Path += "/compact"
-		assert.Equal(t, "null", serve(req).Body.String())
+	t.Run("mixed routes and compact requests use the same global slots", func(t *testing.T) {
 		blocker, probe, done := waitForSlot(t, t.Context())
 		require.NoError(t, db.Create(&model.Channel{Id: 2, Group: user.Group, Models: "other", Status: common.ChannelStatusEnabled}).Error)
 		require.NoError(t, db.Create(&model.Ability{Group: user.Group, Model: "other", ChannelId: 2, Enabled: true}).Error)
 		blocker.Release()
-		require.Equal(t, 503, (<-done).Code)
+		require.Equal(t, 200, (<-done).Code)
+		assert.True(t, probe.read.Load())
+		req, _ := makeRequest(t.Context(), false)
+		req.URL.Path += "/compact"
+		res := serve(req)
+		require.Equal(t, 200, res.Code)
+		assert.Contains(t, res.Body.String(), `"class":"normal"`)
+		assert.Zero(t, s.Stats().Active)
+	})
+	t.Run("custom account shares its cap across keys and sizes", func(t *testing.T) {
+		sc := cfg
+		sc.MaxConcurrent = 3
+		s.Configure(sc)
+		defer s.Configure(cfg)
+		require.NoError(t, db.Model(user).Update("request_queue_concurrency", 2).Error)
+		defer func() { require.NoError(t, db.Model(user).Update("request_queue_concurrency", 0).Error) }()
+		alt := model.Token{UserId: user.Id, Key: "queuealt", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 100}
+		require.NoError(t, db.Create(&alt).Error)
+		a, err := s.AcquireIfCurrent(t.Context(), user.Id, 2, "large", 64<<20, sc)
+		require.NoError(t, err)
+		defer a.Release()
+		req, _ := makeRequest(t.Context(), false)
+		require.Equal(t, 200, serve(req).Code, "custom limit permits a second slot")
+		b, err := s.AcquireIfCurrent(t.Context(), user.Id, 2, "medium", 16<<20, sc)
+		require.NoError(t, err)
+		defer b.Release()
+		req, probe := makeRequest(t.Context(), false)
+		req.Header.Set("Authorization", "Bearer sk-"+alt.Key)
+		req.URL.Path += "/compact"
+		result := make(chan *uploadRecorder, 1)
+		go func() { result <- serve(req) }()
+		require.Eventually(t, func() bool { return s.Stats().Waiting == 1 }, 3*time.Second, time.Millisecond)
 		assert.False(t, probe.read.Load())
-		req, _ = makeRequest(t.Context(), true)
-		assert.Equal(t, "null", serve(req).Body.String())
+		a.Release()
+		res := <-result
+		require.Equal(t, 200, res.Code)
+		assert.True(t, probe.read.Load())
+		assert.NotContains(t, res.Body.String(), `"wait_ms":0`)
+	})
+	t.Run("websocket turns share HTTP capacity without caching their envelope", func(t *testing.T) {
+		runner, _ := newResponsesWSTestRunner(t, token)
+		blocker, err := s.Acquire(t.Context(), 99, "normal", 1)
+		require.NoError(t, err)
+		defer blocker.Release()
+		result := make(chan *types.NewAPIError, 1)
+		req, probe := makeRequest(t.Context(), false)
+		go func() {
+			result <- runner(req, "queue-ws", func(c *gin.Context) *types.NewAPIError {
+				assert.Equal(t, 1, s.Stats().Active)
+				assert.False(t, probe.read.Load())
+				_, cached := c.Get(common.KeyBodyStorage)
+				assert.False(t, cached)
+				return nil
+			})
+		}()
+		require.Eventually(t, func() bool { return s.Stats().Waiting == 1 }, 3*time.Second, time.Millisecond)
+		blocker.Release()
+		require.Nil(t, <-result)
 		assert.Zero(t, s.Stats().Active)
 	})
 }
 
-// Verify the same persisted option, channel eligibility and role projections
+// Verify the same persisted option, account limits and role projections
 // on all primary dialects. The shared fixture only accepts isolated loopback DBs.
 func TestRequestQueueDatabaseMatrix(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -328,7 +380,7 @@ func TestRequestQueueDatabaseMatrix(t *testing.T) {
 				common.OptionMapRWMutex.Unlock()
 			})
 			cfg := requestqueue.DefaultConfig()
-			cfg.Mode, cfg.Groups, cfg.ChannelIDs = "observe", []string{"dedicated"}, []int{9, 15}
+			cfg.Mode = "observe"
 			encoded, err := common.Marshal(cfg)
 			require.NoError(t, err)
 			payload, err := common.Marshal(OptionUpdateRequest{Key: requestqueue.OptionKey, Value: string(encoded)})
@@ -373,33 +425,15 @@ func TestRequestQueueDatabaseMatrix(t *testing.T) {
 				}
 			}
 			p.Release()
-			require.NoError(t, db.Create(&[]model.Ability{
-				{Group: "dedicated", Model: "a", ChannelId: 9, Enabled: true},
-				{Group: "dedicated", Model: "b", ChannelId: 9, Enabled: true},
-				// A disabled channel may briefly have a stale enabled ability.
-				{Group: "dedicated", Model: "b", ChannelId: 13, Enabled: true},
-				{Group: "orphan", Model: "a", ChannelId: 15, Enabled: true},
-				{Group: "mixed", Model: "a", ChannelId: 9, Enabled: true},
-				{Group: "mixed", Model: "b", ChannelId: 11, Enabled: true},
-			}).Error)
-			require.NoError(t, db.Create(&[]model.Channel{
-				{Id: 9, Group: "dedicated,mixed", Models: "a,b", Status: common.ChannelStatusEnabled},
-				{Id: 11, Group: "mixed", Models: "b", Status: common.ChannelStatusEnabled},
-				{Id: 13, Group: "dedicated", Models: "b", Status: common.ChannelStatusManuallyDisabled},
-			}).Error)
-			for _, cached := range []bool{false, true} {
-				common.MemoryCacheEnabled = cached
-				if cached {
-					model.InitChannelCache()
-				}
-				for group, want := range map[string]bool{"dedicated": true, "mixed": false, "orphan": false, "empty": false, "auto": false} {
-					ok, err := model.RequestQueueGroupEligible(t.Context(), group, cfg.ChannelIDs)
-					require.NoError(t, err)
-					assert.Equal(t, want, ok, "group=%s cached=%t", group, cached)
-				}
+			account := model.User{Id: 2, Username: "queue-user", Status: common.UserStatusEnabled, AffCode: "queue"}
+			require.NoError(t, db.Create(&account).Error)
+			for _, limit := range []int{7, 0} {
+				require.NoError(t, account.EditWithTx(db, false, &limit))
+				cached, err := model.GetUserCache(account.Id)
+				require.NoError(t, err)
+				assert.Equal(t, limit, cached.RequestQueueConcurrency)
+				assert.EqualValues(t, 1, cached.AuthVersion)
 			}
-			common.MemoryCacheEnabled = false
-			require.NoError(t, db.Create(&model.User{Id: 2, Username: "queue-user", Status: common.UserStatusEnabled, AffCode: "queue"}).Error)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 			c.Set("id", 2)
 			size, wait := int64(70000000), int64(381)
@@ -431,4 +465,37 @@ func TestRequestQueueDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, "off", requestqueue.Default.Config().Mode, "persistence failure must not enable the queue")
 		})
 	}
+}
+
+func TestRequestQueuePlaygroundRejectsRevokedSession(t *testing.T) {
+	user, _ := setupSecurityEnrollmentTest(t)
+	bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "queue-test")
+	require.NoError(t, err)
+	identity, err := service.ParseAccessToken(bundle.AccessToken)
+	require.NoError(t, err)
+	prev := requestqueue.Default
+	cfg := requestqueue.DefaultConfig()
+	cfg.Mode, cfg.MaxConcurrent = "enforce", 1
+	s := requestqueue.New(cfg)
+	requestqueue.Default = s
+	t.Cleanup(func() { requestqueue.Default = prev })
+	engine := gin.New()
+	engine.POST("/pg/chat/completions", middleware.BodyStorageCleanup(), middleware.UserAuth(), middleware.ModelAdmission(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	blocker, err := s.Acquire(t.Context(), 901, "normal", 1)
+	require.NoError(t, err)
+	defer blocker.Release()
+	req := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", bytes.NewReader([]byte("{}")))
+	req.Header.Set("Authorization", "Bearer "+bundle.AccessToken)
+	probe := &uploadProbe{ReadCloser: req.Body}
+	req.Body = probe
+	result := make(chan int, 1)
+	go func() { rec := httptest.NewRecorder(); engine.ServeHTTP(rec, req); result <- rec.Code }()
+	require.Eventually(t, func() bool { return s.Stats().Waiting == 1 }, 3*time.Second, time.Millisecond)
+	revoked, err := model.RevokeUserSession(user.Id, identity.SessionID, "queue-test")
+	require.NoError(t, err)
+	require.True(t, revoked)
+	blocker.Release()
+	assert.Equal(t, http.StatusUnauthorized, <-result)
+	assert.False(t, probe.read.Load())
+	assert.Zero(t, s.Stats().Active)
 }

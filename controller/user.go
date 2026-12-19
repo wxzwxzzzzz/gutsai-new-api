@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/requestqueue"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
@@ -650,8 +651,15 @@ func GetUserModels(c *gin.Context) {
 }
 
 func UpdateUser(c *gin.Context) {
-	var updatedUser model.User
-	err := common.DecodeJson(c.Request.Body, &updatedUser)
+	var input struct {
+		model.User
+		QueueConcurrency *int `json:"request_queue_concurrency"`
+	}
+	err := common.DecodeJson(c.Request.Body, &input)
+	updatedUser := input.User
+	if input.QueueConcurrency != nil {
+		updatedUser.RequestQueueConcurrency = *input.QueueConcurrency
+	}
 	if err != nil || updatedUser.Id == 0 {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
@@ -698,7 +706,7 @@ func UpdateUser(c *gin.Context) {
 	}
 	authzTouched := false
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {
-		if err := updatedUser.EditWithTx(tx, updatePassword); err != nil {
+		if err := updatedUser.EditWithTx(tx, updatePassword, input.QueueConcurrency); err != nil {
 			return err
 		}
 		touched, err := updateAdminPermissionsForUserInTx(c, tx, updatedUser.Id, originUser.Role, updatedUser.AdminPermissions)
@@ -724,6 +732,10 @@ func UpdateUser(c *gin.Context) {
 	if err := model.PublishUserAuthCache(updatedUser.Id); err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	if input.QueueConcurrency != nil && originUser.RequestQueueConcurrency != updatedUser.RequestQueueConcurrency {
+		requestqueue.Default.UpdateUserLimit(updatedUser.Id, updatedUser.RequestQueueConcurrency)
+		auditParams["request_queue_concurrency"] = updatedUser.RequestQueueConcurrency
 	}
 	recordManageAuditFor(c, updatedUser.Id, "user.update", auditParams)
 	c.JSON(http.StatusOK, gin.H{
@@ -1021,7 +1033,7 @@ func CreateUser(c *gin.Context) {
 		common.ApiErrorT(c, "Cannot create users with permission level equal to or higher than yourself")
 		return
 	}
-	auditParams := map[string]any{"role": user.Role}
+	auditParams := map[string]any{"role": user.Role, "request_queue_concurrency": user.RequestQueueConcurrency}
 	// Creating an administrator grants privilege just like promoting one.
 	if user.Role >= common.RoleAdminUser {
 		authorization := requireAdminUserProof(c, service.VerificationScopeAdminUserCreate, service.AdminUserCreateContext{Role: user.Role})
@@ -1032,10 +1044,11 @@ func CreateUser(c *gin.Context) {
 	}
 	// Even for admin users, we cannot fully trust them!
 	cleanUser := model.User{
-		Username:    user.Username,
-		Password:    user.Password,
-		DisplayName: user.DisplayName,
-		Role:        user.Role, // 保持管理员设置的角色
+		Username:                user.Username,
+		Password:                user.Password,
+		DisplayName:             user.DisplayName,
+		Role:                    user.Role, // 保持管理员设置的角色
+		RequestQueueConcurrency: user.RequestQueueConcurrency,
 	}
 	authzTouched := false
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {

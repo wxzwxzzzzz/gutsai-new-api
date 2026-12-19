@@ -107,9 +107,14 @@ func newPluginGenerationBuilder(staticRoutes []gin.RouteInfo, trustedProxies []s
 
 func productionPluginRouteHandlers(generation *jsplugin.RoutingGeneration, group jsplugin.RouteGroup) []gin.HandlerFunc {
 	binding := group.Bindings[0]
+	admission := middleware.DecompressRequestMiddleware()
 	keys := make([]string, 0, len(group.Bindings))
 	for _, candidate := range group.Bindings {
 		keys = append(keys, candidate.Plugin.Meta.Key)
+		// Dynamic routes can submit work; resolve them only after admission.
+		if candidate.Route.Type != jsplugin.RouteTypeQuery {
+			admission = middleware.ModelAdmission()
+		}
 	}
 	pinRoute := func(c *gin.Context) {
 		pinnedGeneration := generation
@@ -151,6 +156,7 @@ func productionPluginRouteHandlers(generation *jsplugin.RoutingGeneration, group
 		middleware.TokenAuth(),
 		middleware.SystemPerformanceCheck(),
 		middleware.ModelRequestRateLimit(),
+		admission,
 		middleware.PrepareTaskPluginRoute(),
 		middleware.Distribute(),
 		controller.RelayTask,

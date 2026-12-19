@@ -50,6 +50,10 @@ func validUserInfo(username string, role int) bool {
 }
 
 func authHelper(c *gin.Context, minRole int) {
+	dashboardAuthThen(c, minRole, (*gin.Context).Next)
+}
+
+func dashboardAuthThen(c *gin.Context, minRole int, next gin.HandlerFunc) {
 	if _, started := c.Get(accessTokenAuditContextKey); !started {
 		defer finishAccessTokenAudit(c)
 	}
@@ -90,7 +94,7 @@ func authHelper(c *gin.Context, minRole int) {
 		auditWriter = beginAdminAudit(c)
 	}
 
-	c.Next()
+	next(c)
 
 	finishAdminAudit(c, auditWriter)
 }

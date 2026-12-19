@@ -1,17 +1,20 @@
 package router
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/pkg/requestqueue"
 	"github.com/QuantumNous/new-api/plugins"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -180,4 +183,83 @@ func setupRelayRouterTestDB(t *testing.T) {
 			require.NoError(t, os.Unsetenv("SQL_DSN"))
 		}
 	})
+}
+
+func TestRequestQueueModelRoutesShareOneWaitingRoom(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, i18n.Init())
+	cfg := requestqueue.DefaultConfig()
+	cfg.Mode, cfg.MaxConcurrent, cfg.MaxWaiting = "enforce", 1, 1
+	prev := requestqueue.Default
+	s := requestqueue.New(cfg)
+	requestqueue.Default = s
+	t.Cleanup(func() { requestqueue.Default = prev })
+	engine := gin.New()
+	SetRelayRouter(engine)
+	SetTaskPluginProtocolRouter(engine)
+	SetVideoRouter(engine)
+	SetTaskRouter(engine)
+	// Exercise the native plugin handoff as well as the static routes.
+	source, err := plugins.Source("google")
+	require.NoError(t, err)
+	registry := jsplugin.NewRegistry()
+	_, err = registry.RegisterFactory(source, jsplugin.Options{Key: "google"})
+	require.NoError(t, err)
+	require.NoError(t, registry.SetGenerationPreparer(newPluginGenerationBuilder(engine.Routes(), nil, productionPluginRouteHandlers).prepare))
+	require.Empty(t, registry.RoutingErrors())
+	previousRegistry := defaultPluginDispatcher.registry
+	defaultPluginDispatcher.registry = registry
+	t.Cleanup(func() { defaultPluginDispatcher.registry = previousRegistry })
+	engine.NoRoute(defaultPluginDispatcher.dispatch)
+
+	user := model.User{Username: "queue-admin", Group: "auto", Status: common.UserStatusEnabled, Role: common.RoleAdminUser, RequestQueueConcurrency: 32}
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "queueadminkey", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}
+	require.NoError(t, model.DB.Create(&token).Error)
+	holder, err := s.Acquire(t.Context(), 901, "normal", 1)
+	require.NoError(t, err)
+	defer holder.Release()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		p, err := s.Acquire(ctx, 902, "medium", 8<<20)
+		p.Release()
+		done <- err
+	}()
+	require.Eventually(t, func() bool { return s.Stats().Waiting == 1 }, 3*time.Second, time.Millisecond)
+	for _, path := range []string{
+		"/v1/chat/completions", "/v1/responses", "/v1/responses/compact", "/v1/messages", "/v1/realtime",
+		"/v1beta/models/test:generateContent", "/v1beta/models/veo-3.1-generate-preview:predictLongRunning",
+		"/v1/images/generations", "/v1/images/edits", "/v1/audio/transcriptions", "/v1/embeddings", "/v1/rerank",
+		"/v1/video/generations", "/v1/videos", "/v1/videos/sample/remix", "/v1/tasks/sample", "/mj/submit/imagine",
+	} {
+		t.Run(path, func(t *testing.T) {
+			method, key := http.MethodPost, token.Key
+			if path == "/v1/realtime" {
+				method = http.MethodGet
+			}
+			if path == "/v1/chat/completions" {
+				key += "-7"
+			} // pinned channel
+			req := httptest.NewRequest(method, path, strings.NewReader("{}"))
+			req.Header.Set("Authorization", "Bearer sk-"+key)
+			req.Header.Set("Content-Type", "application/json")
+			if path == "/v1/messages" {
+				req.Header.Set("Content-Encoding", "gzip")
+			} // invalid: must not decode first
+			res := httptest.NewRecorder()
+			engine.ServeHTTP(res, req)
+			require.Equal(t, http.StatusServiceUnavailable, res.Code, res.Body.String())
+			assert.Contains(t, res.Body.String(), "request_queue_busy")
+		})
+	}
+	// A saturated queue must not block read-only API clients.
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer sk-"+token.Key)
+	res := httptest.NewRecorder()
+	engine.ServeHTTP(res, req)
+	assert.Equal(t, http.StatusOK, res.Code, res.Body.String())
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
 }

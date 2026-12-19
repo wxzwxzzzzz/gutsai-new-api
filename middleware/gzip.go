@@ -6,7 +6,6 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/pkg/requestqueue"
 	"github.com/andybalholm/brotli"
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
@@ -26,18 +25,6 @@ func (rc *readCloser) Close() error {
 
 func DecompressRequestMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if c.Request.Method == http.MethodPost && c.FullPath() == responsesPath {
-			// gzip.NewReader reads the header. Even that read must wait for admission
-			// in enforcement mode. The route resumes the original decoder on bypass too.
-			if requestqueue.Default.Config().Mode == "enforce" {
-				c.Set(deferredDecoderKey, true)
-				c.Next()
-				return
-			}
-			if c.GetHeader("Content-Encoding") != "" {
-				c.Set(encodedBodyKey, true)
-			}
-		}
 		if prepareRequestBody(c) {
 			c.Next()
 		}

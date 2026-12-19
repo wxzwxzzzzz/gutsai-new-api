@@ -4,59 +4,52 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"slices"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
-	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/requestqueue"
 	"github.com/QuantumNous/new-api/relaykit/types"
-	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
 
-const (
-	responsesPath      = "/v1/responses"
-	deferredDecoderKey = "responses_defer_decoder"
-	encodedBodyKey     = "responses_encoded_body"
-)
+// ModelAdmission is mounted only on model execution and submission routes.
+// Authenticate first, but do not even read a gzip header until a slot is held.
+// One permit covers all retries and stays held through the final stream write.
+func ModelAdmission() gin.HandlerFunc {
+	return modelAdmission(false)
+}
 
-// ResponsesAdmission runs after auth and rate limiting, before the plugin
-// dispatcher first materializes the body, channel selection or pre-consumption.
-func ResponsesAdmission() gin.HandlerFunc {
-	s := requestqueue.Default
+// ModelEventAdmission counts a single WebSocket turn, not an idle connection.
+// The frame is already in memory. It must not populate HTTP body storage: the
+// event handler replaces the envelope with its actual relay payload.
+func ModelEventAdmission() gin.HandlerFunc {
+	return modelAdmission(true)
+}
+
+func modelAdmission(event bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		s := requestqueue.Default
 		cfg := s.Config()
-		if cfg.Mode == "off" || c.Request.Method != http.MethodPost || c.FullPath() != responsesPath {
-			resumeResponses(c)
+		if cfg.Mode == "off" {
+			if event || prepareRequestBody(c) {
+				c.Next()
+			}
+			return
+		}
+		userID, tokenID := c.GetInt("id"), c.GetInt("token_id")
+		identity, dashboard := GetAuthIdentity(c)
+		if userID <= 0 || (tokenID <= 0 && !dashboard) {
+			abortWithOpenAiMessage(c, http.StatusUnauthorized, i18n.T(c, i18n.MsgTokenInvalid))
 			return
 		}
 		group := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
-		userID, tokenID := c.GetInt("id"), c.GetInt("token_id")
-		// A group must be explicitly dedicated. Never make a route decision from
-		// a caller-supplied group, an automatic fallback pool, or a pinned channel.
-		if userID <= 0 || tokenID <= 0 || group == "auto" || !slices.Contains(cfg.Groups, group) {
-			s.Bypass()
-			resumeResponses(c)
-			return
-		}
-		if _, pinned, _ := service.GetChannelConstraints(c).ResolvedPin(); pinned {
-			s.Bypass()
-			resumeResponses(c)
-			return
-		}
+		userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+		userLimit := common.GetContextKeyInt(c, constant.ContextKeyUserRequestQueueConcurrency)
 		ctx := c.Request.Context()
-		allowed, lookupErr := model.RequestQueueGroupEligible(ctx, group, cfg.ChannelIDs)
-		if !allowed || lookupErr != nil {
-			// Don't block unrelated traffic just because exclusivity could not be proved.
-			s.Bypass()
-			resumeResponses(c)
-			return
-		}
 		length := c.Request.ContentLength
-		encoded := c.GetBool(encodedBodyKey) || c.GetHeader("Content-Encoding") != "" || len(c.Request.TransferEncoding) > 0
+		encoded := c.GetHeader("Content-Encoding") != "" || len(c.Request.TransferEncoding) > 0
 		class := cfg.Classify(length, encoded)
 		maxBytes := maxRequestBytes()
 		if cfg.Mode == "enforce" && length > maxBytes {
@@ -68,14 +61,8 @@ func ResponsesAdmission() gin.HandlerFunc {
 		if class == "unknown" {
 			reserved = maxBytes
 		}
-		permit, err := s.AcquireIfCurrent(ctx, userID, class, reserved, cfg)
+		permit, err := s.AcquireIfCurrent(ctx, userID, userLimit, class, reserved, cfg)
 		if err != nil {
-			// A concurrent save must not turn passive telemetry or the fast path
-			// into a rejection. These requests were never in a waiting lane.
-			if errors.Is(err, requestqueue.ErrReconfigured) && (cfg.Mode == "observe" || class == "normal") {
-				resumeResponses(c)
-				return
-			}
 			rejectQueueRequest(c, err)
 			return
 		}
@@ -100,7 +87,9 @@ func ResponsesAdmission() gin.HandlerFunc {
 				c.AbortWithStatus(499)
 				return
 			}
-			if !prepareAdmittedBody(c, info, maxBytes) {
+			if event {
+				info.BodyBytes = info.DeclaredBytes
+			} else if !prepareAdmittedBody(c, info, maxBytes) {
 				return
 			}
 			c.Set(requestqueue.LogKey, info)
@@ -110,16 +99,16 @@ func ResponsesAdmission() gin.HandlerFunc {
 			proceed(c)
 			return
 		}
-		// Credentials, group assignments and routing can change during a wait.
-		// Don't re-run the rate limiter, bill the wait or allow a changed identity.
-		tokenAuthThen(func(c *gin.Context) {
+		// Reauthenticate before reading any queued upload. Never repeat the
+		// rate limiter or let a changed credential use another identity's slot.
+		revalidated := func(c *gin.Context) {
 			if c.GetInt("id") != userID || c.GetInt("token_id") != tokenID ||
-				common.GetContextKeyString(c, constant.ContextKeyUsingGroup) != group {
+				common.GetContextKeyString(c, constant.ContextKeyUsingGroup) != group ||
+				common.GetContextKeyString(c, constant.ContextKeyUserGroup) != userGroup {
 				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgTokenInvalid))
 				return
 			}
-			stillEligible, err := model.RequestQueueGroupEligible(ctx, group, cfg.ChannelIDs)
-			if err != nil || !stillEligible || !cfg.Equal(s.Config()) {
+			if cfg != s.Config() || !permit.WithinUserLimit(common.GetContextKeyInt(c, constant.ContextKeyUserRequestQueueConcurrency)) {
 				rejectQueueRequest(c, requestqueue.ErrReconfigured)
 				return
 			}
@@ -128,34 +117,43 @@ func ResponsesAdmission() gin.HandlerFunc {
 				return
 			}
 			proceed(c)
-		})(c)
-	}
-}
-
-func resumeResponses(c *gin.Context) {
-	if !c.GetBool(deferredDecoderKey) || prepareRequestBody(c) {
-		c.Next()
+		}
+		if tokenID > 0 {
+			tokenAuthThen(revalidated)(c)
+			return
+		}
+		// The playground uses a login session or a dashboard access token.
+		// Do not reuse a per-request PAT lookup made before the wait.
+		c.Set(accessTokenLookupContextKey, nil)
+		dashboardAuthThen(c, common.RoleCommonUser, func(c *gin.Context) {
+			if current, ok := GetAuthIdentity(c); !ok || current != identity {
+				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgTokenInvalid))
+				return
+			}
+			revalidated(c)
+		})
 	}
 }
 
 // Use the existing body cache exactly once. Both the route dispatcher and
 // retries reuse this storage; no request data is retained by the scheduler.
 func prepareAdmittedBody(c *gin.Context, info *requestqueue.Observation, maxBytes int64) bool {
-	if info.Mode == "enforce" && info.Class != "normal" {
+	if c.Request.Method == http.MethodGet || c.Request.Body == nil {
+		return true
+	}
+	if info.Mode == "enforce" {
 		// Include gzip header reads, but never apply the upload deadline to SSE.
 		rc := http.NewResponseController(c.Writer)
 		if rc.SetReadDeadline(time.Now().Add(2*time.Minute)) == nil {
 			defer rc.SetReadDeadline(time.Time{})
 		}
 	}
-	if c.GetBool(deferredDecoderKey) {
-		if c.GetHeader("Content-Encoding") != "" {
-			// Bound the wire size in addition to the decoder's output limit.
-			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
-		}
-		if !prepareRequestBody(c) {
-			return false
-		}
+	if info.Mode == "enforce" && c.GetHeader("Content-Encoding") != "" {
+		// Bound the wire size in addition to the decoder's output limit.
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
+	}
+	if !prepareRequestBody(c) {
+		return false
 	}
 	storage, err := common.GetBodyStorage(c)
 	if c.Request.Context().Err() != nil {
@@ -163,8 +161,14 @@ func prepareAdmittedBody(c *gin.Context, info *requestqueue.Observation, maxByte
 		return false
 	}
 	if err != nil {
-		// GetBodyStorage also caches read failures. Leave the original error
-		// handling to the route, including its 413 response for oversized data.
+		// Reject a compressed or chunked upload that exceeded its decoded
+		// limit even if a downstream handler would not consult the body cache.
+		if info.Mode == "enforce" && common.IsRequestBodyTooLargeError(err) {
+			closeUnreadUpload(c)
+			abortWithOpenAiMessage(c, http.StatusRequestEntityTooLarge, i18n.T(c, i18n.MsgQueueTooLarge), types.ErrorCodeInvalidRequest)
+			return false
+		}
+		// Preserve the original route's error format for other cached read failures.
 		return true
 	}
 	size := storage.Size()

@@ -148,7 +148,7 @@ function QueueStats(props: RequestQueueSnapshot) {
     [t('Waiting requests'), formatNumber(stats.waiting, locale)],
     [t('Waiting users'), formatNumber(stats.waiting_users, locale)],
     [
-      t('Effective concurrency (large)'),
+      t('Effective concurrency (large/unknown)'),
       props.config.mode === 'enforce'
         ? formatNumber(stats.effective_limit, locale)
         : '—',
@@ -166,7 +166,7 @@ function QueueStats(props: RequestQueueSnapshot) {
   ]
   const rows = [
     [
-      t('In flight'),
+      t('Running by size'),
       [
         [t('Normal'), stats.normal],
         [t('Medium'), stats.medium],
@@ -190,7 +190,6 @@ function QueueStats(props: RequestQueueSnapshot) {
         [t('Rejected'), stats.rejected],
         [t('Cancelled'), stats.cancelled],
         [t('Timed out'), stats.timed_out],
-        [t('Bypassed'), stats.bypassed],
       ],
     ],
   ] as const

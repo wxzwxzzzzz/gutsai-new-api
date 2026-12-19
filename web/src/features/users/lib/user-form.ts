@@ -27,11 +27,13 @@ import { quotaUnitsToDollars } from '@/lib/format'
 import { ROLE } from '@/lib/roles'
 
 import { DEFAULT_GROUP } from '../constants'
-import { type UserFormData, type User } from '../types'
+import type { UserFormData, User } from '../types'
 
 // ============================================================================
 // Form Schema
 // ============================================================================
+
+const concurrencyError = 'Enter a whole number from 0 to 32.'
 
 export const userFormSchema = z.object({
   username: z.string().min(1, 'Username is required'),
@@ -39,6 +41,10 @@ export const userFormSchema = z.object({
   password: z.string().optional(),
   role: z.number().optional(),
   quota_dollars: z.number().min(0).optional(),
+  request_queue_concurrency: z
+    .int({ error: concurrencyError })
+    .min(0, concurrencyError)
+    .max(32, concurrencyError),
   group: z.string().optional(),
   remark: z.string().optional(),
   admin_permissions: z
@@ -58,6 +64,7 @@ export const USER_FORM_DEFAULT_VALUES: UserFormValues = {
   password: '',
   role: 1, // Default to common user
   quota_dollars: 0,
+  request_queue_concurrency: 0,
   group: DEFAULT_GROUP,
   remark: '',
   // Filled against the backend catalog at render time; see UsersMutateDrawer.
@@ -79,6 +86,7 @@ export function transformFormDataToPayload(
   const payload: UserFormData & { id?: number } = {
     username: data.username,
     display_name: data.display_name || data.username,
+    request_queue_concurrency: data.request_queue_concurrency,
     password: data.password || undefined,
   }
 
@@ -119,6 +127,7 @@ export function transformUserToFormDefaults(user: User): UserFormValues {
     password: '',
     role: user.role,
     quota_dollars: quotaUnitsToDollars(user.quota),
+    request_queue_concurrency: user.request_queue_concurrency ?? 0,
     group: user.group || DEFAULT_GROUP,
     remark: user.remark || '',
     admin_permissions: user.admin_permissions ?? {},

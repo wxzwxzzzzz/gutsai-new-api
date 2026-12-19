@@ -387,3 +387,36 @@ func TestAdminUserVerificationPolicy(t *testing.T) {
 		assert.Zero(t, flows)
 	})
 }
+
+func TestRequestQueueAdminManagesUserConcurrency(t *testing.T) {
+	_, identity, target := setupAdminUserTest(t)
+	res := adminUserRequest(http.MethodPost, "/api/user/", `{"username":"queue-member","password":"member-password-1","role":1,"request_queue_concurrency":3}`, "", identity, common.RoleAdminUser, nil, CreateUser)
+	require.Contains(t, res.Body.String(), `"success":true`)
+	var created model.User
+	require.NoError(t, model.DB.First(&created, "username = ?", "queue-member").Error)
+	assert.Equal(t, 3, created.RequestQueueConcurrency)
+	for _, tc := range []struct {
+		field   string
+		role    int
+		success bool
+		want    int
+	}{
+		{`,"request_queue_concurrency":32`, common.RoleAdminUser, true, 32},
+		{"", common.RoleAdminUser, true, 32}, // legacy edit
+		{`,"request_queue_concurrency":-1`, common.RoleAdminUser, false, 32},
+		{`,"request_queue_concurrency":33`, common.RoleAdminUser, false, 32},
+		{`,"request_queue_concurrency":1.5`, common.RoleAdminUser, false, 32},
+		{`,"request_queue_concurrency":2`, common.RoleCommonUser, false, 32},
+		{`,"request_queue_concurrency":0`, common.RoleAdminUser, true, 0},
+	} {
+		payload := fmt.Sprintf(`{"id":%d,"username":"managed-user","group":"default"%s}`, target.Id, tc.field)
+		res := adminUserRequest(http.MethodPut, "/api/user/", payload, "", identity, tc.role, nil, UpdateUser)
+		var result securityEnrollmentResponse
+		require.NoError(t, common.Unmarshal(res.Body.Bytes(), &result))
+		require.Equal(t, tc.success, result.Success, res.Body.String())
+		user, err := model.GetUserCache(target.Id)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, user.RequestQueueConcurrency)
+		assert.Equal(t, target.AuthVersion, user.AuthVersion)
+	}
+}

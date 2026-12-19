@@ -15,7 +15,7 @@ import (
 
 func schedulerConfig() Config {
 	return Config{
-		Mode: "enforce", Groups: []string{"test"}, ChannelIDs: []int{1},
+		Mode:      "enforce",
 		MediumMiB: 8, LargeMiB: 64, MaxConcurrent: 1, PerUser: 1,
 		MaxWaiting: 4, WaitSeconds: 10,
 	}
@@ -37,53 +37,43 @@ type acquisition struct {
 
 // Inside synctest, each call establishes enqueue order without advancing time.
 func submit(ctx context.Context, s *Scheduler, id int, class string, size int64) <-chan acquisition {
+	return submitWithLimit(ctx, s, id, 0, class, size)
+}
+
+func submitWithLimit(ctx context.Context, s *Scheduler, id, limit int, class string, size int64) <-chan acquisition {
 	result := make(chan acquisition, 1)
 	go func() {
-		p, err := s.AcquireIfCurrent(ctx, id, class, size, s.Config())
+		p, err := s.AcquireIfCurrent(ctx, id, limit, class, size, s.Config())
 		result <- acquisition{p, err}
 	}()
 	synctest.Wait()
 	return result
 }
 
-func TestSchedulerFairnessAndIndependentLanes(t *testing.T) {
+func TestSchedulerSystemWideFairness(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := New(schedulerConfig())
 		blocker := admitNow(t, s, 9, "large", 80<<20)
-		a1 := submit(t.Context(), s, 1, "large", 80<<20)
-		a2 := submit(t.Context(), s, 1, "unknown", -1)
+		a1 := submitWithLimit(t.Context(), s, 1, 32, "normal", 80)
+		a2 := submitWithLimit(t.Context(), s, 1, 32, "unknown", -1)
 		p, err := s.Acquire(t.Context(), 1, "large", 80<<20)
 		require.ErrorIs(t, err, ErrUserFull)
 		assert.Nil(t, p)
 		b1 := submit(t.Context(), s, 2, "unknown", 90<<20)
-		b2 := submit(t.Context(), s, 2, "large", 80<<20)
+		b2 := submit(t.Context(), s, 2, "medium", 20<<20)
 		p, err = s.Acquire(t.Context(), 3, "unknown", -1)
 		require.ErrorIs(t, err, ErrFull)
 		assert.Nil(t, p)
 
-		// Even the same user's medium and normal requests bypass the full large lane.
-		medium := admitNow(t, s, 9, "medium", 32<<20)
-		normal := admitNow(t, s, 9, "normal", 20)
-		m := submit(t.Context(), s, 1, "medium", 32<<20)
 		st := s.Stats()
-		assert.Equal(t, 5, st.Waiting)
+		assert.Equal(t, 4, st.Waiting)
 		assert.Equal(t, 2, st.WaitingUsers)
-		assert.Equal(t, 3, st.Active)
+		assert.Equal(t, 1, st.Active)
 		assert.Equal(t, 9, st.TopUserID)
-		assert.Equal(t, 3, st.TopActive)
-		assert.Equal(t, 1, st.Normal)
-		assert.Equal(t, 1, st.Medium)
+		assert.Equal(t, 1, st.TopActive)
 		assert.Equal(t, 1, st.Large)
 		assert.Equal(t, int64(2), st.Rejected)
-
-		<-time.After(250 * time.Millisecond)
-		medium.Release()
-		mr := <-m
-		require.NoError(t, mr.err)
-		assert.Equal(t, 250*time.Millisecond, mr.p.Wait)
-		mr.p.Release()
-		normal.Release()
-		<-time.After(250 * time.Millisecond)
+		<-time.After(500 * time.Millisecond)
 		blocker.Release()
 		for _, next := range []<-chan acquisition{a1, b1, a2, b2} {
 			synctest.Wait()
@@ -99,8 +89,45 @@ func TestSchedulerFairnessAndIndependentLanes(t *testing.T) {
 		assert.Zero(t, st.TopActive)
 		assert.Zero(t, st.WaitingUsers)
 		assert.Zero(t, st.Waiting)
-		assert.Equal(t, int64(8), st.Admitted)
-		assert.Equal(t, 450.0, st.AverageWaitMS)
+		assert.Equal(t, int64(5), st.Admitted)
+		assert.Equal(t, 500.0, st.AverageWaitMS)
+	})
+}
+
+func TestSchedulerOverridesShareSystemAndAccountSlots(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := schedulerConfig()
+		cfg.MaxConcurrent, cfg.MaxWaiting = 3, 10
+		s := New(cfg)
+		a, err := s.AcquireIfCurrent(t.Context(), 1, 2, "normal", 1, cfg)
+		require.NoError(t, err)
+		b, err := s.AcquireIfCurrent(t.Context(), 1, 2, "medium", 10<<20, cfg)
+		require.NoError(t, err)
+		assert.True(t, b.WithinUserLimit(2))
+		assert.False(t, b.WithinUserLimit(0))
+		own := submitWithLimit(t.Context(), s, 1, 2, "unknown", -1)
+		other := admitNow(t, s, 2, "normal", 1)
+		custom := submitWithLimit(t.Context(), s, 3, 32, "normal", 1)
+		assert.Equal(t, 3, s.Stats().Active)
+		assert.Equal(t, 2, s.Stats().Waiting)
+		s.UpdateUserLimit(1, 0) // revert to 1 while two requests are running
+		a.Release()
+		third := <-custom
+		require.NoError(t, third.err)
+		assert.Equal(t, 1, s.Stats().Waiting)
+		other.Release()
+		synctest.Wait()
+		assert.Empty(t, own)
+		s.UpdateUserLimit(1, 2) // enlarged cap wakes an eligible queued request
+		r := <-own
+		require.NoError(t, r.err)
+		assert.Equal(t, 3, s.Stats().Active)
+		assert.Equal(t, 2, s.Stats().TopActive)
+		assert.Equal(t, 1, s.Stats().Unknown)
+		b.Release()
+		third.p.Release()
+		r.p.Release()
+		assert.Zero(t, s.Stats().Active)
 	})
 }
 
@@ -182,10 +209,9 @@ func TestSchedulerReconfigurationAndSnapshots(t *testing.T) {
 		cfg := schedulerConfig()
 		s := New(cfg)
 		before := s.Config()
-		cfg.Groups[0], cfg.ChannelIDs[0] = "changed", 2
-		require.True(t, s.Config().Equal(schedulerConfig()))
+		cfg.WaitSeconds++
+		require.Equal(t, schedulerConfig(), s.Config())
 		active := admitNow(t, s, 1, "large", 100<<20)
-		medium := admitNow(t, s, 1, "medium", 10<<20)
 		l := submit(t.Context(), s, 2, "large", 100<<20)
 		m := submit(t.Context(), s, 2, "medium", 10<<20)
 		s.Configure(schedulerConfig())
@@ -197,22 +223,19 @@ func TestSchedulerReconfigurationAndSnapshots(t *testing.T) {
 			require.ErrorIs(t, r.err, ErrReconfigured)
 			assert.Nil(t, r.p)
 		}
-		assert.True(t, before.Equal(schedulerConfig()))
-		_, err := s.AcquireIfCurrent(t.Context(), 3, "normal", 1, before)
+		assert.Equal(t, schedulerConfig(), before)
+		_, err := s.AcquireIfCurrent(t.Context(), 3, 0, "normal", 1, before)
 		require.ErrorIs(t, err, ErrReconfigured)
-		medium.Release()
 		l = submit(t.Context(), s, 2, "unknown", -1)
 		cfg.Mode = "observe"
 		s.Configure(cfg)
 		require.ErrorIs(t, (<-l).err, ErrReconfigured)
 		observed := admitNow(t, s, 1, "unknown", -1)
-		s.Bypass()
-		assert.Equal(t, int64(1), s.Stats().Bypassed)
 		assert.Equal(t, 2, s.Stats().Active)
 		observe := s.Config()
 		cfg.Mode = "enforce"
 		s.Configure(cfg)
-		_, err = s.AcquireIfCurrent(t.Context(), 3, "large", 100<<20, observe)
+		_, err = s.AcquireIfCurrent(t.Context(), 3, 0, "large", 100<<20, observe)
 		require.ErrorIs(t, err, ErrReconfigured)
 		l = submit(t.Context(), s, 2, "large", 100<<20)
 		active.Release()
@@ -224,9 +247,8 @@ func TestSchedulerReconfigurationAndSnapshots(t *testing.T) {
 		observed.Release()
 		st := s.Stats()
 		assert.Zero(t, st.Active)
-		assert.Equal(t, int64(3), st.Admitted)
+		assert.Equal(t, int64(2), st.Admitted)
 		admitNow(t, s, 4, "large", 100<<20).Release()
-		s.Bypass()
 		assert.Equal(t, st, s.Stats())
 	})
 }
@@ -254,12 +276,12 @@ func TestSchedulerMemoryGuard(t *testing.T) {
 		b := admitNow(t, s, 2, "unknown", -1)
 		s.SetAvailableMiB(900)
 		assert.Equal(t, 2, s.Stats().Active)
-		c := submit(t.Context(), s, 3, "unknown", -1)
-		d := submit(t.Context(), s, 4, "large", 128<<20)
-		admitNow(t, s, 3, "medium", 12<<20).Release()
-		admitNow(t, s, 3, "normal", 50).Release()
+		c := submitWithLimit(t.Context(), s, 3, 32, "unknown", -1)
+		d := submitWithLimit(t.Context(), s, 4, 32, "large", 128<<20)
 		a.Release()
 		b.Release()
+		admitNow(t, s, 5, "medium", 12<<20).Release()
+		admitNow(t, s, 5, "normal", 50).Release()
 		s.SetAvailableMiB(1024)
 		synctest.Wait()
 		assert.Equal(t, 2, s.Stats().Waiting)
@@ -401,15 +423,22 @@ func TestAdmissionConfigAndBoundaries(t *testing.T) {
 	} {
 		assert.Equal(t, tc.class, cfg.Classify(tc.size, tc.encoded))
 	}
-	cfg.Mode, cfg.Groups, cfg.ChannelIDs = "observe", []string{"dedicated"}, []int{4}
+	cfg.Mode = "observe"
 	encoded, err := common.Marshal(cfg)
 	require.NoError(t, err)
 	parsed, err := ParseConfig(string(encoded))
 	require.NoError(t, err)
 	require.Equal(t, cfg, parsed)
+	var legacy map[string]any
+	require.NoError(t, common.Unmarshal(encoded, &legacy))
+	legacy["groups"], legacy["channel_ids"] = []string{"dedicated"}, []int{4}
+	oldJSON, err := common.Marshal(legacy)
+	require.NoError(t, err)
+	upgraded, err := ParseConfig(string(oldJSON))
+	require.NoError(t, err)
+	require.Equal(t, cfg, upgraded)
 	for key, invalid := range map[string][]any{
-		"mode": {"invalid"}, "groups": {[]string{}, []string{"auto"}, []string{"*"}, []string{"a", "a"}},
-		"channel_ids": {[]int{}, []int{1, 1}, []int{-1}}, "per_user": {0, 3}, "max_concurrent": {33},
+		"mode": {"invalid"}, "groups": {[]string{"dedicated"}}, "channel_ids": {[]int{4}}, "per_user": {0, 3}, "max_concurrent": {33},
 		"large_mib": {8, 1025}, "medium_mib": {0}, "wait_seconds": {0, 121}, "max_waiting": {201},
 		"memory_guard": {nil, "true"}, "unknown_key": {true},
 	} {
