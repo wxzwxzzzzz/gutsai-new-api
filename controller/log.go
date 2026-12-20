@@ -286,8 +286,13 @@ func GetLogsSelfStat(c *gin.Context) {
 	tokenName := c.Query("token_name")
 	modelName := c.Query("model_name")
 	group := c.Query("group")
-	// Personal views cannot filter on internal channel identifiers.
-	stat, err := model.SumUserUsedQuota(c.GetInt("id"), startTimestamp, endTimestamp, modelName, tokenName, 0, group)
+	channel, _ := strconv.Atoi(c.Query("channel"))
+	// Ordinary users cannot use an internal channel identifier to narrow their
+	// personal statistics. Administrators retain the official channel filter.
+	if c.GetInt("role") < common.RoleAdminUser {
+		channel = 0
+	}
+	stat, err := model.SumUserUsedQuota(c.GetInt("id"), startTimestamp, endTimestamp, modelName, tokenName, channel, group)
 	if err != nil {
 		common.ApiError(c, err)
 		return
