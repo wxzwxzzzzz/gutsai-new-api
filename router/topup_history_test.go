@@ -38,7 +38,8 @@ func TestTopUpArchiveHistoryDatabaseMatrix(t *testing.T) {
 		{common.DatabaseTypeSQLite, "", func(dsn string) gorm.Dialector { return sqlite.Open(dsn) },
 			"SELECT sqlite_version()", "PRAGMA query_only = ON", "PRAGMA query_only", "1"},
 		{common.DatabaseTypeMySQL, "TEST_TOPUP_HISTORY_MYSQL_DSN", func(dsn string) gorm.Dialector { return mysql.Open(dsn) },
-			"SELECT VERSION()", "SET SESSION TRANSACTION READ ONLY", "SELECT @@session.transaction_read_only", "1"},
+			"SELECT VERSION()", "SET SESSION TRANSACTION READ ONLY",
+			"SHOW SESSION VARIABLES LIKE '%read_only'", "ON"},
 		{common.DatabaseTypePostgreSQL, "TEST_TOPUP_HISTORY_POSTGRES_DSN", func(dsn string) gorm.Dialector { return postgres.Open(dsn) },
 			"SHOW server_version", "SET default_transaction_read_only = on", "SHOW default_transaction_read_only", "on"},
 	} {
@@ -109,9 +110,26 @@ func TestTopUpArchiveHistoryDatabaseMatrix(t *testing.T) {
 			}
 			require.NoError(t, db.Create(&rows).Error)
 			require.NoError(t, db.Exec(dbCase.readOnly).Error)
-			var readOnly string
-			require.NoError(t, db.Raw(dbCase.readOnlyStatus).Scan(&readOnly).Error)
-			require.Equal(t, dbCase.readOnlyExpected, readOnly)
+			if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
+				// Older MySQL 5.7 releases expose only tx_read_only.
+				var modes []struct {
+					Name  string `gorm:"column:Variable_name"`
+					Value string
+				}
+				require.NoError(t, db.Raw(dbCase.readOnlyStatus).Scan(&modes).Error)
+				found := false
+				for _, mode := range modes {
+					if mode.Name == "transaction_read_only" || mode.Name == "tx_read_only" {
+						found = true
+						require.Equal(t, dbCase.readOnlyExpected, mode.Value)
+					}
+				}
+				require.True(t, found, "expected a MySQL session transaction read-only variable")
+			} else {
+				var readOnly string
+				require.NoError(t, db.Raw(dbCase.readOnlyStatus).Scan(&readOnly).Error)
+				require.Equal(t, dbCase.readOnlyExpected, readOnly)
+			}
 
 			engine := gin.New()
 			SetApiRouter(engine)
