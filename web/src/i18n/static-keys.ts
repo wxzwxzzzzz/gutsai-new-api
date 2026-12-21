@@ -486,6 +486,10 @@ export const STATIC_I18N_KEYS = [
   'Limit Reached',
   'No plans available',
   'Select payment method',
+  // Billing history status labels.
+  'Incomplete (failed or canceled)',
+  'Failed',
+  'Unknown',
   'Wallet First',
   'Wallet Only',
   'Subscription First',

@@ -247,7 +247,7 @@ export interface UserWalletData {
 /**
  * Topup record status
  */
-export type TopupStatus = 'success' | 'pending' | 'expired'
+export type TopupStatus = 'success' | 'pending' | 'expired' | 'failed'
 
 /**
  * Topup billing record
@@ -259,12 +259,13 @@ export interface TopupRecord {
   user_id: number
   /** Topup amount (quota) */
   amount: number
-  /** Payment amount (actual money paid) */
+  /** Order amount. Only a successful archive record confirms payment. */
   money: number
   /** Trade/order number */
   trade_no: string
   /** Payment method type */
   payment_method: string
+  payment_provider?: string
   /** Creation timestamp */
   create_time: number
   /** Completion timestamp */

@@ -45,8 +45,13 @@ import {
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
-import { formatCurrencyFromUSD } from '@/lib/currency'
+import { toIntlLocale } from '@/i18n/languages'
+import {
+  formatCurrencyFromUSD,
+  formatLocalCurrencyAmount,
+} from '@/lib/currency'
 import { formatNumber } from '@/lib/format'
+import { cn } from '@/lib/utils'
 
 import { useBillingHistory } from '../../hooks/use-billing-history'
 import {
@@ -64,7 +69,8 @@ export function BillingHistoryDialog({
   open,
   onOpenChange,
 }: BillingHistoryDialogProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const {
     records,
     total,
@@ -187,17 +193,32 @@ export function BillingHistoryDialog({
             {!loading && records.length > 0 && (
               <div className='space-y-3'>
                 {records.map((record) => {
-                  const statusConfig = getStatusConfig(record.status)
+                  const archived = record.payment_provider === 'sub2api_archive'
+                  const statusConfig = getStatusConfig(record.status, archived)
+                  const archiveAmountLabel =
+                    record.status === 'success'
+                      ? t('Amount paid')
+                      : t('Order amount')
                   return (
                     <div
                       key={record.id}
                       className='rounded-lg border p-3 sm:p-4'
                     >
                       {/* Header Row */}
-                      <div className='flex items-start justify-between gap-2'>
-                        <div className='min-w-0 flex-1 space-y-1'>
+                      <div
+                        className={cn(
+                          'flex items-start justify-between gap-2',
+                          archived && 'flex-col sm:flex-row'
+                        )}
+                      >
+                        <div className='w-full min-w-0 flex-1 space-y-1'>
                           <div className='flex min-w-0 items-center gap-2'>
-                            <code className='text-foreground truncate font-mono text-sm'>
+                            <code
+                              className={cn(
+                                'text-foreground font-mono text-sm',
+                                archived ? 'min-w-0 break-all' : 'truncate'
+                              )}
+                            >
                               {record.trade_no}
                             </code>
                             <Button
@@ -217,20 +238,39 @@ export function BillingHistoryDialog({
                                 label={`${t('User ID')}: ${record.user_id}`}
                                 variant='neutral'
                                 size='sm'
+                                className={archived ? 'shrink-0' : undefined}
                                 copyText={String(record.user_id)}
                               />
                             )}
                           </div>
                           <div className='text-muted-foreground text-xs'>
+                            {archived && <span>{t('Created At')} </span>}
                             {formatTimestamp(record.create_time)}
                           </div>
+                          {archived &&
+                            record.complete_time != null &&
+                            record.complete_time > 0 && (
+                              <div className='text-muted-foreground text-xs'>
+                                {t('Completed at')}{' '}
+                                {formatTimestamp(record.complete_time)}
+                              </div>
+                            )}
                         </div>
-                        <StatusBadge
-                          label={t(statusConfig.label)}
-                          variant={statusConfig.variant}
-                          showDot
-                          copyable={false}
-                        />
+                        <div className='flex max-w-full flex-wrap items-center gap-1'>
+                          {archived && (
+                            <StatusBadge
+                              label={t('Legacy top-up')}
+                              variant='info'
+                              copyable={false}
+                            />
+                          )}
+                          <StatusBadge
+                            label={t(statusConfig.label)}
+                            variant={statusConfig.variant}
+                            showDot
+                            copyable={false}
+                          />
+                        </div>
                       </div>
 
                       {/* Details Grid */}
@@ -245,28 +285,48 @@ export function BillingHistoryDialog({
                         </div>
                         <div className='space-y-1'>
                           <Label className='text-muted-foreground text-xs'>
-                            {t('Amount')}
+                            {archived ? t('Face value') : t('Amount')}
                           </Label>
                           <div className='text-sm font-semibold'>
-                            {formatCurrencyFromUSD(record.amount, {
-                              digitsLarge: 2,
-                              digitsSmall: 2,
-                              abbreviate: false,
-                            })}
+                            {archived
+                              ? formatNumber(record.amount, locale)
+                              : formatCurrencyFromUSD(record.amount, {
+                                  digitsLarge: 2,
+                                  digitsSmall: 2,
+                                  abbreviate: false,
+                                })}
                           </div>
                         </div>
                         <div className='space-y-1'>
                           <Label className='text-muted-foreground text-xs'>
-                            {t('Payment')}
+                            {archived ? archiveAmountLabel : t('Payment')}
                           </Label>
-                          <div className='text-sm font-semibold text-red-600'>
-                            {formatNumber(record.money)}
+                          <div
+                            className={cn(
+                              'text-sm font-semibold',
+                              archived ? 'wrap-anywhere' : 'text-red-600'
+                            )}
+                          >
+                            {archived
+                              ? formatLocalCurrencyAmount(record.money, {
+                                  locale,
+                                  showSymbol: false,
+                                  abbreviate: false,
+                                  digitsLarge: 20,
+                                  digitsSmall: 20,
+                                })
+                              : formatNumber(record.money)}
                           </div>
+                          {archived && (
+                            <div className='text-muted-foreground text-xs'>
+                              {t('Currency not recorded')}
+                            </div>
+                          )}
                         </div>
                       </div>
 
                       {/* Admin Actions */}
-                      {isAdmin && record.status === 'pending' && (
+                      {isAdmin && !archived && record.status === 'pending' && (
                         <div className='mt-4 flex justify-end'>
                           <Button
                             size='sm'
