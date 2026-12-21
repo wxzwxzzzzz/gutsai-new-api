@@ -42,6 +42,10 @@ export const STATUS_CONFIG: Record<TopupStatus, StatusConfig> = {
     variant: 'warning',
     label: 'Pending',
   },
+  failed: {
+    variant: 'danger',
+    label: 'Failed',
+  },
   expired: {
     variant: 'danger',
     label: 'Expired',
@@ -51,8 +55,18 @@ export const STATUS_CONFIG: Record<TopupStatus, StatusConfig> = {
 /**
  * Get status badge configuration
  */
-export function getStatusConfig(status: TopupStatus): StatusConfig {
-  return STATUS_CONFIG[status] || STATUS_CONFIG.pending
+export function getStatusConfig(
+  status: TopupStatus,
+  archived = false
+): StatusConfig {
+  if (archived && status === 'failed') {
+    // The migration combined failed and canceled orders.
+    return { variant: 'neutral', label: 'Incomplete (failed or canceled)' }
+  }
+  if (!Object.hasOwn(STATUS_CONFIG, status)) {
+    return { variant: 'neutral', label: 'Unknown' }
+  }
+  return STATUS_CONFIG[status]
 }
 
 /**
