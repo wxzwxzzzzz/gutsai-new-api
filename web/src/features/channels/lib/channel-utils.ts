@@ -284,9 +284,21 @@ export function parseChannelSettings(
     return {}
   }
   try {
-    return JSON.parse(settingStr) as ChannelSettings
+    return (JSON.parse(settingStr) as ChannelSettings | null) ?? {}
   } catch {
     return {}
+  }
+}
+
+export function getChannelRequestIndicators(
+  channel: Pick<Channel, 'setting' | 'param_override'>
+) {
+  const settings = parseChannelSettings(channel.setting)
+  return {
+    isPassThrough: settings.pass_through_body_enabled === true,
+    hasParamOverride:
+      settings.has_param_override === true ||
+      Boolean(channel.param_override?.trim()),
   }
 }
 

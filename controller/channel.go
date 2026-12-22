@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -70,12 +72,87 @@ func parseStatusFilter(statusParam string) int {
 	}
 }
 
-func clearChannelInfo(channel *model.Channel) {
-	channel.OtherInfo = common.PublicErrorFieldsJSON(channel.OtherInfo)
-	channel.BalanceDetail = channel.GetBalanceDetail()
-	if channel.ChannelInfo.IsMultiKey {
-		channel.ChannelInfo.MultiKeyDisabledReason = nil
-		channel.ChannelInfo.MultiKeyDisabledTime = nil
+func prepareChannelResponse(c *gin.Context, channels ...*model.Channel) {
+	canEditSensitive := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
+	for _, channel := range channels {
+		if channel == nil {
+			continue
+		}
+		// Complete keys are only returned by the separately verified key endpoint.
+		channel.Key = ""
+		channel.OtherInfo = common.PublicErrorFieldsJSON(channel.OtherInfo)
+		channel.BalanceDetail = channel.GetBalanceDetail()
+		if channel.ChannelInfo.IsMultiKey {
+			channel.ChannelInfo.MultiKeyDisabledReason = nil
+			channel.ChannelInfo.MultiKeyDisabledTime = nil
+		}
+		if !canEditSensitive {
+			redactChannelSettings(channel)
+			continue
+		}
+		// Writers see the actual override. A response-only flag copied into
+		// stored settings must not turn the warning on when it is absent.
+		if channel.Setting == nil || *channel.Setting == "" {
+			continue
+		}
+		var fields map[string]json.RawMessage
+		if common.UnmarshalJsonStr(*channel.Setting, &fields) == nil && fields["has_param_override"] != nil {
+			delete(fields, "has_param_override")
+			if data, err := common.Marshal(fields); err == nil {
+				channel.Setting = common.GetPointer(string(data))
+			}
+		}
+	}
+}
+
+// Keep the plugin identities, request indicators and staged model metadata.
+// Do not call GetSetting or GetOtherSettings here: they can write back on invalid JSON.
+func redactChannelSettings(channel *model.Channel) {
+	hasParamOverride := channel.ParamOverride != nil && strings.TrimSpace(*channel.ParamOverride) != ""
+	channel.ParamOverride = nil
+	channel.HeaderOverride = nil
+	channel.Other = ""
+	channel.OpenAIOrganization = nil
+	if channel.BaseURL != nil {
+		u, err := url.Parse(*channel.BaseURL)
+		if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			channel.BaseURL = nil
+		}
+	}
+
+	setting, settings := channel.Setting, channel.OtherSettings
+	channel.Setting = nil
+	channel.OtherSettings = ""
+	type channelReadSetting struct {
+		PassThroughBodyEnabled bool     `json:"pass_through_body_enabled,omitempty"`
+		HasParamOverride       bool     `json:"has_param_override,omitempty"`
+		TaskPluginKey          string   `json:"task_plugin_key,omitempty"`
+		TaskExtendPluginKeys   []string `json:"task_extend_plugin_keys,omitempty"`
+	}
+	var visible channelReadSetting
+	if setting != nil && common.UnmarshalJsonStr(*setting, &visible) != nil {
+		// A malformed value may have populated only part of the struct.
+		visible = channelReadSetting{}
+	}
+	visible.HasParamOverride = hasParamOverride
+	if setting != nil || hasParamOverride {
+		if data, err := common.Marshal(visible); err == nil {
+			channel.Setting = common.GetPointer(string(data))
+		}
+	}
+
+	var updates struct {
+		Enabled       bool     `json:"upstream_model_update_check_enabled,omitempty"`
+		AutoSync      bool     `json:"upstream_model_update_auto_sync_enabled,omitempty"`
+		LastCheckTime int64    `json:"upstream_model_update_last_check_time,omitempty"`
+		Added         []string `json:"upstream_model_update_last_detected_models,omitempty"`
+		Removed       []string `json:"upstream_model_update_last_removed_models,omitempty"`
+		Ignored       []string `json:"upstream_model_update_ignored_models,omitempty"`
+	}
+	if settings != "" && common.UnmarshalJsonStr(settings, &updates) == nil {
+		if data, err := common.Marshal(updates); err == nil {
+			channel.OtherSettings = string(data)
+		}
 	}
 }
 
@@ -289,9 +366,7 @@ func GetAllChannels(c *gin.Context) {
 		}
 	}
 
-	for _, datum := range channelData {
-		clearChannelInfo(datum)
-	}
+	prepareChannelResponse(c, channelData...)
 
 	countQuery := buildChannelListQuery(groupFilter, statusFilter, -1)
 	var results []struct {
@@ -484,9 +559,7 @@ func SearchChannels(c *gin.Context) {
 
 	pagedData := channelData[startIdx:endIdx]
 
-	for _, datum := range pagedData {
-		clearChannelInfo(datum)
-	}
+	prepareChannelResponse(c, pagedData...)
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -511,9 +584,7 @@ func GetChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if channel != nil {
-		clearChannelInfo(channel)
-	}
+	prepareChannelResponse(c, channel)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -1479,8 +1550,7 @@ func UpdateChannel(c *gin.Context) {
 		updateAudit["base_url_source"] = "plugin_default"
 	}
 	recordManageAudit(c, "channel.update", updateAudit)
-	channel.Key = ""
-	clearChannelInfo(&channel.Channel)
+	prepareChannelResponse(c, &channel.Channel)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -1908,7 +1978,7 @@ type KeyStatus struct {
 	Status       int    `json:"status"` // 1: enabled, 2: disabled
 	DisabledTime int64  `json:"disabled_time,omitempty"`
 	Reason       string `json:"reason,omitempty"`
-	KeyPreview   string `json:"key_preview"` // first 10 chars of key for identification
+	KeyPreview   string `json:"key_preview"` // masked key for identification, or a plugin credential label
 }
 
 // ManageMultiKeys handles multi-key management operations
@@ -2001,11 +2071,12 @@ func ManageMultiKeys(c *gin.Context) {
 				}
 			}
 
-			// Create key preview (first 10 chars); a plugin credential shows its label.
-			keyPreview := key
+			// Never add a suffix to the prefix exposed by older previews.
+			// Keep short keys completely masked, including multibyte keys.
+			keyPreview := "********"
 			if preview, ok := service.PluginCredentialPreview(key); ok {
 				keyPreview = preview
-			} else if len(key) > 10 {
+			} else if utf8.RuneCountInString(key) > 20 && utf8.ValidString(key[:10]) {
 				keyPreview = key[:10] + "..."
 			}
 
