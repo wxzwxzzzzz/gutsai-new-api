@@ -47,6 +47,18 @@ describe('request queue validation', () => {
     expect(schema.parse(minimum)).toEqual(minimum)
   })
 
+  it.each([33, 512, 1024])(
+    'accepts global concurrency %s without increasing the default per-user ceiling',
+    (max_concurrent) => {
+      const schema = createQueueFormSchema(i18next.t)
+      const config = { ...draft, max_concurrent }
+      expect(schema.parse(config)).toEqual(config)
+      expect(
+        schema.safeParse({ ...config, per_user: 33 }).error?.issues
+      ).toContainEqual(expect.objectContaining({ path: ['per_user'] }))
+    }
+  )
+
   it.each(['off', 'observe', 'enforce'])(
     'ignores legacy routing filters when reading and saving %s',
     (mode) => {
@@ -64,7 +76,7 @@ describe('request queue validation', () => {
     ['large_mib', 1025],
     ['large_mib', 1],
     ['max_concurrent', 0],
-    ['max_concurrent', 33],
+    ['max_concurrent', 1025],
     ['max_concurrent', 1.5],
     ['per_user', 0],
     ['per_user', 33],

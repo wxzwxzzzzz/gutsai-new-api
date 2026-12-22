@@ -3104,6 +3104,7 @@
     "Give this group a recognizable name.": "このグループに認識しやすい名前を付けます。",
     "Global and channel settings": "全体設定とチャネル設定",
     "Global concurrency": "システム全体の同時実行上限",
+    "Global concurrency accepts {{min}}–{{max}}. Memory protection can lower the effective limit.": "システム全体の同時実行上限は {{min}}～{{max}} で設定できます。メモリ保護により実効上限が下がることがあります。",
     "Global configuration and administrative tools.": "グローバル設定と管理ツール。",
     "Global Coverage": "グローバルカバレッジ",
     "Global default": "全体の既定値",

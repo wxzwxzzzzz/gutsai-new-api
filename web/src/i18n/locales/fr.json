@@ -3104,6 +3104,7 @@
     "Give this group a recognizable name.": "Donnez un nom reconnaissable à ce groupe.",
     "Global and channel settings": "Paramètres globaux et du canal",
     "Global concurrency": "Limite globale de requêtes simultanées",
+    "Global concurrency accepts {{min}}–{{max}}. Memory protection can lower the effective limit.": "La limite globale accepte de {{min}} à {{max}}. La protection mémoire peut réduire la limite effective.",
     "Global configuration and administrative tools.": "Configuration globale et outils d'administration.",
     "Global Coverage": "Couverture mondiale",
     "Global default": "Valeur globale par défaut",

@@ -258,7 +258,7 @@ describe('request queue settings', () => {
     const medium = await screen.findByLabelText('Medium threshold (MiB)')
     const large = screen.getByLabelText('Large threshold (MiB)')
     expect(globalLimit()).toHaveAttribute('min', '1')
-    expect(globalLimit()).toHaveAttribute('max', '32')
+    expect(globalLimit()).toHaveAttribute('max', '1024')
     expect(perUser()).toHaveAttribute('max', '2')
     fireEvent.change(medium, { target: { value: '64' } })
     fireEvent.change(perUser(), { target: { value: '3' } })
@@ -278,6 +278,47 @@ describe('request queue settings', () => {
     await waitFor(() => expect(large).toBeValid())
     expect(perUser()).toBeValid()
     expect(perUser()).toHaveAttribute('max', '5')
+  })
+
+  it('saves 1024 globally but rejects 1025 globally and 33 as the default per-user limit', async () => {
+    const get = vi.spyOn(api, 'get').mockResolvedValue(snapshot())
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const { user } = renderQueue()
+    const global = await screen.findByLabelText('Global concurrency')
+    expect(global).toHaveAccessibleDescription(
+      /Global concurrency accepts 1–1024/
+    )
+    fireEvent.change(global, { target: { value: '1025' } })
+    await user.click(save())
+    await waitFor(() => expect(global).toBeInvalid())
+    expect(put).not.toHaveBeenCalled()
+
+    fireEvent.change(global, { target: { value: '1024' } })
+    expect(perUser()).toHaveAttribute('max', '32')
+    fireEvent.change(perUser(), { target: { value: '33' } })
+    await user.click(save())
+    await waitFor(() => expect(perUser()).toBeInvalid())
+    expect(put).not.toHaveBeenCalled()
+
+    fireEvent.change(perUser(), { target: { value: '32' } })
+    get.mockResolvedValue(snapshot({ max_concurrent: 1024, per_user: 32 }))
+    await user.click(save())
+    await waitFor(() => expect(save()).toBeDisabled())
+    expect(put).toHaveBeenCalledExactlyOnceWith('/api/option/', {
+      key: 'RequestQueueConfig',
+      value: JSON.stringify({
+        mode: 'off',
+        medium_mib: 8,
+        large_mib: 64,
+        max_concurrent: 1024,
+        per_user: 32,
+        max_waiting: 10,
+        wait_seconds: 60,
+        memory_guard: true,
+      }),
+    })
   })
 
   it('refreshes the running mode and metrics without mixing new server values into the draft until reset', async () => {

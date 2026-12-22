@@ -3104,6 +3104,7 @@
     "Give this group a recognizable name.": "为此分组提供一个可识别的名称。",
     "Global and channel settings": "全局与渠道设置",
     "Global concurrency": "全局总并发上限",
+    "Global concurrency accepts {{min}}–{{max}}. Memory protection can lower the effective limit.": "全局并发可填 {{min}}–{{max}}。内存保护可能降低实际可用并发。",
     "Global configuration and administrative tools.": "全局配置和管理工具。",
     "Global Coverage": "全球覆盖",
     "Global default": "全局默认",

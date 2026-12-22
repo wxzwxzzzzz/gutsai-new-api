@@ -225,7 +225,7 @@ func (s *Scheduler) acquire(ctx context.Context, userID, userLimit int, class st
 }
 
 func (s *Scheduler) userLimit(override int) int {
-	if override < 1 || override > 32 {
+	if override < 1 || override > maxPerUserConcurrency {
 		return s.cfg.PerUser
 	}
 	return override

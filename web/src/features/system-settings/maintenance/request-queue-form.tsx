@@ -45,6 +45,7 @@ import { useResetForm } from '../hooks/use-reset-form'
 import { useUpdateOption } from '../hooks/use-update-option'
 import {
   createQueueFormSchema,
+  maxPerUserConcurrency,
   queueModeLabels,
   type RequestQueueConfig,
 } from './lib/request-queue'
@@ -69,7 +70,11 @@ export function RequestQueueForm(props: RequestQueueFormProps) {
     control: form.control,
     name: 'max_concurrent',
   })
-  const perUserMax = schema.shape.max_concurrent.safeParse(globalLimit).data
+  const perUserMax = Math.min(
+    schema.shape.max_concurrent.safeParse(globalLimit).data ??
+      maxPerUserConcurrency,
+    maxPerUserConcurrency
+  )
   // The option is atomic: never mix a refreshed config into a pending draft.
   useResetForm(form, isDirty || saving ? undefined : props.config)
 
@@ -159,7 +164,7 @@ export function RequestQueueForm(props: RequestQueueFormProps) {
                       type='number'
                       min={schema.shape[name].minValue ?? undefined}
                       max={
-                        name === 'per_user' && perUserMax !== undefined
+                        name === 'per_user'
                           ? perUserMax
                           : (schema.shape[name].maxValue ?? undefined)
                       }
@@ -178,6 +183,13 @@ export function RequestQueueForm(props: RequestQueueFormProps) {
         </SettingsFormGrid>
         <SettingsFormGrid className='text-muted-foreground gap-2 text-xs lg:grid-cols-3 lg:gap-4'>
           <p id={`${id}-limits`}>
+            {t(
+              'Global concurrency accepts {{min}}–{{max}}. Memory protection can lower the effective limit.',
+              {
+                min: schema.shape.max_concurrent.minValue,
+                max: schema.shape.max_concurrent.maxValue,
+              }
+            )}{' '}
             {t(
               'Concurrency and waiting limits apply across all request sizes. Each user’s limit covers all their API keys and models.'
             )}

@@ -5,6 +5,11 @@ import "github.com/QuantumNous/new-api/common"
 
 const OptionKey = "RequestQueueConfig"
 
+const (
+	maxGlobalConcurrency  = 1024
+	maxPerUserConcurrency = 32
+)
+
 // Config is persisted as a single option: never apply individual fields from
 // different revisions. Both concurrency limits are shared across all sizes.
 type Config struct {
@@ -59,7 +64,8 @@ func ParseConfig(value string) (Config, error) {
 	}
 	if common.UnmarshalJsonStr(value, &c) != nil || (c.Mode != "off" && c.Mode != "observe" && c.Mode != "enforce") ||
 		c.MediumMiB < 1 || c.LargeMiB <= c.MediumMiB || c.LargeMiB > 1024 ||
-		c.MaxConcurrent < 1 || c.MaxConcurrent > 32 || c.PerUser < 1 || c.PerUser > c.MaxConcurrent ||
+		c.MaxConcurrent < 1 || c.MaxConcurrent > maxGlobalConcurrency ||
+		c.PerUser < 1 || c.PerUser > min(c.MaxConcurrent, maxPerUserConcurrency) ||
 		c.MaxWaiting < 1 || c.MaxWaiting > 200 || c.WaitSeconds < 1 || c.WaitSeconds > 120 {
 		return Config{}, invalid
 	}

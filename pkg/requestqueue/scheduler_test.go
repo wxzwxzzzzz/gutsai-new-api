@@ -3,6 +3,7 @@ package requestqueue
 import (
 	"context"
 	"math"
+	"strconv"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -129,6 +130,45 @@ func TestSchedulerOverridesShareSystemAndAccountSlots(t *testing.T) {
 		r.p.Release()
 		assert.Zero(t, s.Stats().Active)
 	})
+}
+
+func TestSchedulerWideGlobalLimit(t *testing.T) {
+	for _, maximum := range []int{512, 1024} {
+		t.Run(strconv.Itoa(maximum), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := schedulerConfig()
+				cfg.MaxConcurrent, cfg.MemoryGuard = maximum, true
+				s := New(cfg)
+				s.SetMemory(common.QueueMemory{HostMiB: 16 << 10})
+				running := make([]*Permit, maximum)
+				for i := range running {
+					running[i] = admitNow(t, s, i+1, "normal", 1)
+				}
+				overflow := submit(t.Context(), s, maximum+1, "normal", 1)
+				assert.Equal(t, maximum, s.Stats().Active)
+				require.Equal(t, 1, s.Stats().Waiting)
+				require.Empty(t, overflow)
+
+				running[0].Release()
+				synctest.Wait()
+				require.Len(t, overflow, 1)
+				next := <-overflow
+				require.NoError(t, next.err)
+				assert.Equal(t, maximum, s.Stats().Active)
+				assert.Zero(t, s.Stats().Waiting)
+
+				// Lower headroom reduces admission without interrupting a stream.
+				s.SetMemory(common.QueueMemory{HostMiB: 900})
+				assert.Equal(t, maximum/2, s.Stats().EffectiveTotal)
+				assert.Equal(t, maximum, s.Stats().Active)
+				for _, permit := range running[1:] {
+					permit.Release()
+				}
+				next.p.Release()
+				assert.Zero(t, s.Stats().Active)
+			})
+		})
+	}
 }
 
 func TestSchedulerUserLimitAndCancelledHead(t *testing.T) {
@@ -597,8 +637,17 @@ func TestAdmissionConfigAndBoundaries(t *testing.T) {
 	upgraded, err := ParseConfig(string(oldJSON))
 	require.NoError(t, err)
 	require.Equal(t, cfg, upgraded)
+	for _, limit := range []int{33, 512, 1024} {
+		wide := cfg
+		wide.MaxConcurrent, wide.PerUser = limit, 32
+		b, err := common.Marshal(wide)
+		require.NoError(t, err)
+		got, err := ParseConfig(string(b))
+		require.NoError(t, err, "max_concurrent=%d", limit)
+		assert.Equal(t, wide, got)
+	}
 	for key, invalid := range map[string][]any{
-		"mode": {"invalid"}, "groups": {[]string{"dedicated"}}, "channel_ids": {[]int{4}}, "per_user": {0, 3}, "max_concurrent": {33},
+		"mode": {"invalid"}, "groups": {[]string{"dedicated"}}, "channel_ids": {[]int{4}}, "per_user": {0, 3}, "max_concurrent": {0, 1025, 32.5},
 		"large_mib": {8, 1025}, "medium_mib": {0}, "wait_seconds": {0, 121}, "max_waiting": {201},
 		"memory_guard": {nil, "true"}, "unknown_key": {true},
 	} {
@@ -612,4 +661,9 @@ func TestAdmissionConfigAndBoundaries(t *testing.T) {
 			assert.Error(t, err, "%s=%v", key, v)
 		}
 	}
+	cfg.MaxConcurrent, cfg.PerUser = 1024, 33
+	encoded, err = common.Marshal(cfg)
+	require.NoError(t, err)
+	_, err = ParseConfig(string(encoded))
+	assert.Error(t, err, "a higher global maximum must not widen the default per-user limit")
 }

@@ -3104,6 +3104,7 @@
     "Give this group a recognizable name.": "Give this group a recognizable name.",
     "Global and channel settings": "Global and channel settings",
     "Global concurrency": "Global concurrency",
+    "Global concurrency accepts {{min}}–{{max}}. Memory protection can lower the effective limit.": "Global concurrency accepts {{min}}–{{max}}. Memory protection can lower the effective limit.",
     "Global configuration and administrative tools.": "Global configuration and administrative tools.",
     "Global Coverage": "Global Coverage",
     "Global default": "Global default",

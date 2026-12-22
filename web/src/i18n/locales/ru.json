@@ -3104,6 +3104,7 @@
     "Give this group a recognizable name.": "Дайте этой группе узнаваемое имя.",
     "Global and channel settings": "Глобальные настройки и настройки канала",
     "Global concurrency": "Общий лимит одновременных запросов",
+    "Global concurrency accepts {{min}}–{{max}}. Memory protection can lower the effective limit.": "Общий лимит можно задать от {{min}} до {{max}}. Защита памяти может снизить действующий лимит.",
     "Global configuration and administrative tools.": "Глобальная конфигурация и административные инструменты.",
     "Global Coverage": "Глобальное покрытие",
     "Global default": "Глобальное значение по умолчанию",

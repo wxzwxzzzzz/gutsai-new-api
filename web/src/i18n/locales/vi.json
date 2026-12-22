@@ -3104,6 +3104,7 @@
     "Give this group a recognizable name.": "Hãy đặt cho nhóm này một cái tên dễ nhận biết.",
     "Global and channel settings": "Cài đặt toàn cục và kênh",
     "Global concurrency": "Tổng số yêu cầu đồng thời tối đa",
+    "Global concurrency accepts {{min}}–{{max}}. Memory protection can lower the effective limit.": "Giới hạn đồng thời toàn hệ thống có thể đặt từ {{min}} đến {{max}}. Tính năng bảo vệ bộ nhớ có thể giảm giới hạn thực tế.",
     "Global configuration and administrative tools.": "Cấu hình toàn cục và công cụ quản trị.",
     "Global Coverage": "Phạm vi toàn cầu",
     "Global default": "Mặc định toàn cục",

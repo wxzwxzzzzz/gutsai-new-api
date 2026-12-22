@@ -20,6 +20,8 @@ import type { TFunction } from 'i18next'
 import { z } from 'zod'
 
 const queueMode = z.enum(['off', 'observe', 'enforce'])
+const maxGlobalConcurrency = 1024
+export const maxPerUserConcurrency = 32
 
 export const requestQueueSnapshot = z.object({
   config: z.object({
@@ -81,8 +83,8 @@ export function createQueueFormSchema(t: TFunction) {
       mode: queueMode,
       medium_mib: integer(1023),
       large_mib: integer(1024, 2),
-      max_concurrent: integer(32),
-      per_user: integer(32),
+      max_concurrent: integer(maxGlobalConcurrency),
+      per_user: integer(maxPerUserConcurrency),
       max_waiting: integer(200),
       wait_seconds: integer(120),
       memory_guard: z.boolean(),
