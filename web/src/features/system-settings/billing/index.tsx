@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { SettingsPage } from '../components/settings-page'
+import { DEFAULT_TOPUP_BONUS } from '../integrations/lib/topup-bonus'
 import type { BillingSettings } from '../types'
 import {
   BILLING_DEFAULT_SECTION,
@@ -69,6 +70,7 @@ const defaultBillingSettings: BillingSettings = {
   PayMethods: '',
   'payment_setting.amount_options': '',
   'payment_setting.amount_discount': '',
+  'payment_setting.topup_bonus': DEFAULT_TOPUP_BONUS,
   'payment_setting.epay_sign_type': 'MD5',
   'payment_setting.epay_merchant_private_key': '',
   'payment_setting.epay_platform_public_key': '',

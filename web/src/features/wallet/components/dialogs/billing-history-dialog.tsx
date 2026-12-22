@@ -59,6 +59,7 @@ import {
   getPaymentMethodName,
   formatTimestamp,
 } from '../../lib/billing'
+import { TopupCreditSummary } from '../topup-bonus'
 
 interface BillingHistoryDialogProps {
   open: boolean
@@ -195,7 +196,10 @@ export function BillingHistoryDialog({
                 {records.map((record) => {
                   const archived = record.payment_provider === 'sub2api_archive'
                   const statusConfig = getStatusConfig(record.status, archived)
-                  const archiveAmountLabel =
+                  const bonusOrder =
+                    record.payment_provider === 'epay' &&
+                    (record.bonus_quota ?? 0) > 0
+                  const paymentLabel =
                     record.status === 'success'
                       ? t('Amount paid')
                       : t('Order amount')
@@ -299,7 +303,9 @@ export function BillingHistoryDialog({
                         </div>
                         <div className='space-y-1'>
                           <Label className='text-muted-foreground text-xs'>
-                            {archived ? archiveAmountLabel : t('Payment')}
+                            {archived || bonusOrder
+                              ? paymentLabel
+                              : t('Payment')}
                           </Label>
                           <div
                             className={cn(
@@ -307,6 +313,7 @@ export function BillingHistoryDialog({
                               archived ? 'wrap-anywhere' : 'text-red-600'
                             )}
                           >
+                            {bonusOrder && '¥'}
                             {archived
                               ? formatLocalCurrencyAmount(record.money, {
                                   locale,
@@ -315,7 +322,7 @@ export function BillingHistoryDialog({
                                   digitsLarge: 20,
                                   digitsSmall: 20,
                                 })
-                              : formatNumber(record.money)}
+                              : formatNumber(record.money, locale)}
                           </div>
                           {archived && (
                             <div className='text-muted-foreground text-xs'>
@@ -324,6 +331,13 @@ export function BillingHistoryDialog({
                           )}
                         </div>
                       </div>
+
+                      {bonusOrder && (
+                        <TopupCreditSummary
+                          credits={record}
+                          status={record.status}
+                        />
+                      )}
 
                       {/* Admin Actions */}
                       {isAdmin && !archived && record.status === 'pending' && (

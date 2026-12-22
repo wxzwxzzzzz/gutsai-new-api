@@ -18,7 +18,10 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { TFunction } from 'i18next'
 
+import { formatLocalCurrencyAmount, getCurrencyDisplay } from '@/lib/currency'
+
 import { DEFAULT_DISCOUNT_RATE } from '../constants'
+import type { PaymentQuote } from '../types'
 
 // ============================================================================
 // Wallet-specific Formatting Functions
@@ -61,6 +64,20 @@ export function formatCurrency(amount: number | string): string {
     minimumFractionDigits: 0,
     maximumFractionDigits: Math.abs(numeric) >= 1 ? 2 : 4,
   }).format(numeric)
+}
+
+export function formatQuotedPayment(
+  amount: number,
+  quote?: PaymentQuote | null
+): string {
+  if (quote?.epay && getCurrencyDisplay().config.quotaDisplayType === 'CNY') {
+    return formatLocalCurrencyAmount(amount, {
+      abbreviate: false,
+      digitsLarge: 2,
+      digitsSmall: 2,
+    })
+  }
+  return formatCurrency(amount)
 }
 
 /**

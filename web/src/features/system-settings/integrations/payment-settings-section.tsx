@@ -20,7 +20,7 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Code2, Eye, ShieldAlert } from 'lucide-react'
 import * as React from 'react'
-import { useForm, type Resolver } from 'react-hook-form'
+import { useForm, useWatch, type Resolver } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import * as z from 'zod'
@@ -72,7 +72,9 @@ import { safeNumberFieldProps } from '../utils/numeric-field'
 import { AmountDiscountVisualEditor } from './amount-discount-visual-editor'
 import { AmountOptionsVisualEditor } from './amount-options-visual-editor'
 import { CreemProductsVisualEditor } from './creem-products-visual-editor'
+import { topupBonusSchema } from './lib/topup-bonus'
 import { PaymentMethodsVisualEditor } from './payment-methods-visual-editor'
+import { TopupBonusEditor } from './topup-bonus-editor'
 import {
   formatJsonForEditor,
   getJsonError,
@@ -155,6 +157,7 @@ const paymentSchema = z.object({
       })
     }
   }),
+  TopupBonus: topupBonusSchema,
   StripeApiSecret: z.string(),
   StripeWebhookSecret: z.string(),
   StripePriceId: z.string(),
@@ -274,18 +277,28 @@ export function PaymentSettingsSection({
       productID: waffoPancakeProvisionedProductID ?? '',
     })
 
-  React.useEffect(() => {
+  const [previousMethods, setPreviousMethods] = React.useState(
+    waffoDefaultValues.WaffoPayMethods
+  )
+  if (previousMethods !== waffoDefaultValues.WaffoPayMethods) {
+    setPreviousMethods(waffoDefaultValues.WaffoPayMethods)
     setWaffoPayMethods(parseWaffoPayMethods(waffoDefaultValues.WaffoPayMethods))
-  }, [waffoDefaultValues.WaffoPayMethods])
+  }
 
-  React.useEffect(() => {
-    const nextBinding = {
-      storeID: waffoPancakeProvisionedStoreID ?? '',
-      productID: waffoPancakeProvisionedProductID ?? '',
-    }
+  const [previousBinding, setPreviousBinding] = React.useState(
+    waffoPancakeSavedBinding
+  )
+  const storeID = waffoPancakeProvisionedStoreID ?? ''
+  const productID = waffoPancakeProvisionedProductID ?? ''
+  if (
+    previousBinding.storeID !== storeID ||
+    previousBinding.productID !== productID
+  ) {
+    const nextBinding = { storeID, productID }
+    setPreviousBinding(nextBinding)
     setWaffoPancakeSelection(nextBinding)
     setWaffoPancakeSavedBinding(nextBinding)
-  }, [waffoPancakeProvisionedProductID, waffoPancakeProvisionedStoreID])
+  }
 
   const complianceStatements = React.useMemo(
     () => [
@@ -369,6 +382,7 @@ export function PaymentSettingsSection({
       PayMethods: formatJsonForEditor(initialFormValues.PayMethods),
       AmountOptions: formatJsonForEditor(initialFormValues.AmountOptions),
       AmountDiscount: formatJsonForEditor(initialFormValues.AmountDiscount),
+      TopupBonus: formatJsonForEditor(initialFormValues.TopupBonus),
       CreemProducts: formatJsonForEditor(initialFormValues.CreemProducts),
     },
   })
@@ -426,6 +440,7 @@ export function PaymentSettingsSection({
       PayMethods: formatJsonForEditor(parsedDefaults.PayMethods),
       AmountOptions: formatJsonForEditor(parsedDefaults.AmountOptions),
       AmountDiscount: formatJsonForEditor(parsedDefaults.AmountDiscount),
+      TopupBonus: formatJsonForEditor(parsedDefaults.TopupBonus),
       CreemProducts: formatJsonForEditor(parsedDefaults.CreemProducts),
     })
   }, [defaultsSignature, form])
@@ -444,6 +459,7 @@ export function PaymentSettingsSection({
       PayMethods: values.PayMethods.trim(),
       AmountOptions: values.AmountOptions.trim(),
       AmountDiscount: values.AmountDiscount.trim(),
+      TopupBonus: values.TopupBonus.trim(),
       StripeApiSecret: values.StripeApiSecret.trim(),
       StripeWebhookSecret: values.StripeWebhookSecret.trim(),
       StripePriceId: values.StripePriceId.trim(),
@@ -491,6 +507,7 @@ export function PaymentSettingsSection({
       PayMethods: initialRef.current.PayMethods.trim(),
       AmountOptions: initialRef.current.AmountOptions.trim(),
       AmountDiscount: initialRef.current.AmountDiscount.trim(),
+      TopupBonus: normalizeJsonForComparison(initialRef.current.TopupBonus),
       StripeApiSecret: initialRef.current.StripeApiSecret.trim(),
       StripeWebhookSecret: initialRef.current.StripeWebhookSecret.trim(),
       StripePriceId: initialRef.current.StripePriceId.trim(),
@@ -604,6 +621,15 @@ export function PaymentSettingsSection({
       updates.push({
         key: 'payment_setting.amount_discount',
         value: sanitized.AmountDiscount,
+      })
+    }
+
+    if (
+      normalizeJsonForComparison(sanitized.TopupBonus) !== initial.TopupBonus
+    ) {
+      updates.push({
+        key: 'payment_setting.topup_bonus',
+        value: sanitized.TopupBonus,
       })
     }
 
@@ -759,7 +785,18 @@ export function PaymentSettingsSection({
     }
 
     for (const update of updates) {
-      await updateOption.mutateAsync(update)
+      try {
+        await updateOption.mutateAsync(update)
+      } catch {
+        // useUpdateOption reports the server error. Keep the rejected draft editable.
+        return
+      }
+      if (update.key === 'payment_setting.topup_bonus') {
+        initialRef.current = {
+          ...initialRef.current,
+          TopupBonus: sanitized.TopupBonus,
+        }
+      }
     }
 
     if (!hasWaffoPancakeChanges) {
@@ -820,7 +857,10 @@ export function PaymentSettingsSection({
     }
   }
 
-  const currentFormValues = form.watch()
+  const currentFormValues = {
+    ...initialFormValues,
+    ...useWatch({ control: form.control }),
+  }
   const waffoValues: WaffoSettingsValues = {
     WaffoEnabled: currentFormValues.WaffoEnabled,
     WaffoApiKey: currentFormValues.WaffoApiKey,
@@ -911,7 +951,7 @@ export function PaymentSettingsSection({
 
       <Form {...form}>
         <SettingsForm
-          onSubmit={form.handleSubmit(onSubmit)}
+          onSubmit={(event) => form.handleSubmit(onSubmit)(event)}
           className={cn(
             'gap-y-8',
             !complianceConfirmed && 'pointer-events-none opacity-40'
@@ -919,7 +959,7 @@ export function PaymentSettingsSection({
           data-no-autosubmit='true'
         >
           <SettingsPageFormActions
-            onSave={form.handleSubmit(onSubmit)}
+            onSave={() => form.handleSubmit(onSubmit)()}
             isSaving={updateOption.isPending || isSubmitting}
             saveLabel='Save all settings'
           />
@@ -1179,6 +1219,17 @@ export function PaymentSettingsSection({
                     )}
                   />
                 </div>
+                <FormField
+                  control={form.control}
+                  name='TopupBonus'
+                  render={({ field }) => (
+                    <TopupBonusEditor
+                      value={field.value}
+                      onChange={field.onChange}
+                      disabled={!complianceConfirmed || isSubmitting}
+                    />
+                  )}
+                />
               </div>
             </TabsContent>
 
