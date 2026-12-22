@@ -19,6 +19,15 @@ For commercial licensing, please contact support@quantumnous.com
 // Static translation keys that don't get picked up by the t('...') regex.
 // These cover dynamic labels (e.g. constants, configs) that are passed into t at runtime.
 export const STATIC_I18N_KEYS = [
+  'Invalid top-up bonus configuration',
+  'Top-up quote has changed. Refresh the quote and try again.',
+  'Enter positive numbers with up to two decimal places.',
+  'The payment threshold cannot exceed CNY 1,000,000.',
+  'Each payment threshold must be unique.',
+  'The bonus cannot exceed the payment threshold.',
+  'The bonus rate cannot exceed 100%.',
+  'Use up to 50 bonus tiers.',
+  'Add a tier before enabling the bonus.',
   'Enter a whole number from 0 to 32.',
   'Generic / Gemini',
   'GPT',

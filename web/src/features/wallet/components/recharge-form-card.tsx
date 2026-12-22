@@ -17,7 +17,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Gift, ExternalLink, Loader2, Receipt, WalletCards } from 'lucide-react'
-import { useState, useEffect } from 'react'
 import { Trans, useTranslation } from 'react-i18next'
 
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -39,12 +38,14 @@ import { cn } from '@/lib/utils'
 
 import {
   formatCurrency,
+  formatQuotedPayment,
   getDiscountLabel,
   getPaymentIcon,
   getMinTopupAmount,
   calculatePresetPricing,
 } from '../lib'
 import type {
+  PaymentQuote,
   PaymentMethod,
   PresetAmount,
   TopupInfo,
@@ -52,6 +53,7 @@ import type {
   WaffoPayMethod,
 } from '../types'
 import { CreemProductsSection } from './creem-products-section'
+import { TopupBonusPreview, TopupBonusRules } from './topup-bonus'
 
 interface RechargeFormCardProps {
   topupInfo: TopupInfo | null
@@ -61,6 +63,7 @@ interface RechargeFormCardProps {
   topupAmount: number
   onTopupAmountChange: (amount: number) => void
   paymentAmount: number
+  quote?: PaymentQuote | null
   calculating: boolean
   onPaymentMethodSelect: (method: PaymentMethod) => void
   paymentLoading: string | null
@@ -91,6 +94,7 @@ export function RechargeFormCard({
   topupAmount,
   onTopupAmountChange,
   paymentAmount,
+  quote,
   calculating,
   onPaymentMethodSelect,
   paymentLoading,
@@ -113,21 +117,9 @@ export function RechargeFormCard({
   enableWaffoPancakeTopup,
 }: RechargeFormCardProps) {
   const { t } = useTranslation()
-  const [localAmount, setLocalAmount] = useState(topupAmount.toString())
-
-  useEffect(() => {
-    // Empty string must survive, otherwise the field can never be cleared
-    setLocalAmount((prev) =>
-      prev === '' && topupAmount === 0 ? prev : topupAmount.toString()
-    )
-  }, [topupAmount])
-
   const handleAmountChange = (value: string) => {
-    setLocalAmount(value)
-    const numValue = Number.parseInt(value) || 0
-    if (numValue >= 0) {
-      onTopupAmountChange(numValue)
-    }
+    const amount = Number(value)
+    onTopupAmountChange(Number.isSafeInteger(amount) && amount > 0 ? amount : 0)
   }
 
   const hasConfigurableTopup =
@@ -221,6 +213,9 @@ export function RechargeFormCard({
         <div className='space-y-4 sm:space-y-6'>
           {hasConfigurableTopup && (
             <>
+              {topupInfo?.enable_online_topup && (
+                <TopupBonusRules bonus={topupInfo.topup_bonus} />
+              )}
               {presetAmounts.length > 0 && (
                 <div className='space-y-2.5 sm:space-y-3'>
                   <Label className='text-muted-foreground text-xs font-medium tracking-wider uppercase'>
@@ -298,11 +293,11 @@ export function RechargeFormCard({
                 >
                   {t('Custom Amount')}
                 </Label>
-                <div className='grid grid-cols-[minmax(0,1fr)_minmax(110px,0.55fr)] gap-2 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center'>
+                <div className='grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center'>
                   <Input
                     id='topup-amount'
                     type='number'
-                    value={localAmount}
+                    value={topupAmount || ''}
                     onChange={(e) => handleAmountChange(e.target.value)}
                     min={minTopup}
                     placeholder={t('Minimum {{amount}}', { amount: minTopup })}
@@ -315,12 +310,15 @@ export function RechargeFormCard({
                     {calculating ? (
                       <Skeleton className='h-5 w-16' />
                     ) : (
-                      <span className='text-sm font-semibold'>
-                        {formatCurrency(paymentAmount)}
+                      <span className='text-sm font-semibold tabular-nums'>
+                        {paymentAmount > 0
+                          ? formatQuotedPayment(paymentAmount, quote)
+                          : '—'}
                       </span>
                     )}
                   </div>
                 </div>
+                <TopupBonusPreview quote={quote} />
               </div>
 
               <div className='space-y-2.5 sm:space-y-3'>

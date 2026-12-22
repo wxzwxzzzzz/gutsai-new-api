@@ -30,6 +30,10 @@ import zhTW from '@/i18n/locales/zh-TW.json'
 import zhCN from '@/i18n/locales/zh.json'
 import { api } from '@/lib/api'
 import { useAuthStore } from '@/stores/auth-store'
+import {
+  DEFAULT_CURRENCY_CONFIG,
+  useSystemConfigStore,
+} from '@/stores/system-config-store'
 
 import { BillingHistoryDialog } from '../components/dialogs/billing-history-dialog'
 
@@ -48,9 +52,18 @@ const archived = {
 
 afterEach(() => {
   useAuthStore.getState().auth.setUser(null)
+  useSystemConfigStore
+    .getState()
+    .setConfig({ currency: DEFAULT_CURRENCY_CONFIG })
 })
 
-async function showRecord(fields: Partial<typeof archived>, role = 10) {
+async function showRecord(
+  fields: Partial<typeof archived> & {
+    base_quota?: number
+    bonus_quota?: number
+  },
+  role = 10
+) {
   const record = { ...archived, ...fields }
   useAuthStore.getState().auth.setUser({ id: 7, username: 'viewer', role })
   vi.spyOn(api, 'get').mockResolvedValue({
@@ -157,3 +170,69 @@ it('keeps original amounts across interface language changes and falls back for 
     expect(screen.getByText(i18n.t('Legacy top-up'))).toBeVisible()
   }
 })
+
+const gift = {
+  payment_provider: 'epay',
+  amount: 100,
+  money: 90.75,
+  base_quota: 50000000,
+  bonus_quota: 2500000,
+}
+
+it.each([1, 10])(
+  'shows the paid amount separately from the credited snapshot for role %i',
+  async (role) => {
+    useSystemConfigStore.getState().setConfig({
+      currency: { ...DEFAULT_CURRENCY_CONFIG, quotaDisplayType: 'CNY' },
+    })
+    const i18n = await showRecord(gift, role)
+    expect(screen.getByText('¥90.75')).toBeVisible()
+    expect(screen.getByText('实付金额')).toBeVisible()
+    expect(screen.getByText('+¥5')).toBeVisible()
+    expect(screen.getByText('¥105')).toBeVisible()
+    for (const language of [
+      'zhCN',
+      'zhTW',
+      'en',
+      'fr',
+      'ru',
+      'ja',
+      'vi',
+      'invalid_language',
+    ]) {
+      await act(() => i18n.changeLanguage(language))
+      expect(screen.getByText(i18n.t('Total credited'))).toBeVisible()
+      expect(screen.getByText(i18n.t('Top-up bonus'))).toBeVisible()
+    }
+  }
+)
+
+it.each([1, 10])(
+  'marks a pending bonus as an estimate and respects completion permissions for role %i',
+  async (role) => {
+    await showRecord({ ...gift, status: 'pending' }, role)
+    expect(screen.getByText('预计到账')).toBeVisible()
+    expect(screen.getByText('订单金额')).toBeVisible()
+    expect(screen.queryByText('已到账合计')).not.toBeInTheDocument()
+    expect(!!screen.queryByRole('button', { name: '补单' })).toBe(role === 10)
+  }
+)
+
+it.each(['failed', 'expired', 'unknown'])(
+  'never reports an unsuccessful %s bonus as credited',
+  async (status) => {
+    await showRecord({ ...gift, status })
+    expect(screen.getByText('赠额未到账')).toBeVisible()
+    expect(screen.queryByText('实付金额')).not.toBeInTheDocument()
+    expect(screen.queryByText('预计到账')).not.toBeInTheDocument()
+    expect(screen.queryByText('已到账合计')).not.toBeInTheDocument()
+  }
+)
+
+it.each(['sub2api_archive', 'stripe'])(
+  'ignores bonus fields on %s orders',
+  async (payment_provider) => {
+    await showRecord({ ...gift, payment_provider })
+    expect(screen.queryByText('充值赠送')).not.toBeInTheDocument()
+  }
+)

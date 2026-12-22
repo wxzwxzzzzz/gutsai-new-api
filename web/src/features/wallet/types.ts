@@ -34,7 +34,30 @@ export interface ApiResponse<T = unknown> {
  */
 export type TopupInfoResponse = ApiResponse<TopupInfo>
 export type RedemptionResponse = ApiResponse<number>
-export type AmountResponse = ApiResponse<string>
+export type TopupBonus = {
+  mode: 'off' | 'fixed' | 'percent'
+  rules: { amount: number; value: number }[]
+}
+
+export interface TopupCredits {
+  base_quota?: number
+  bonus_quota?: number
+}
+
+export type AmountResponse = ApiResponse<string> &
+  TopupCredits & {
+    bonus_ineligible_reason?: 'discount'
+  }
+
+export interface PaymentQuote {
+  topupAmount: number
+  paymentType: string
+  epay: boolean
+  bonus_ineligible_reason?: 'discount'
+  money: string
+  base_quota: number
+  bonus_quota: number
+}
 export type PaymentResponse = ApiResponse<Record<string, unknown>> & {
   url?: string
 }
@@ -132,6 +155,7 @@ export interface TopupInfo {
   stripe_min_topup: number
   /** Preset amount options */
   amount_options: number[]
+  topup_bonus?: TopupBonus
   /** Discount rates by amount */
   discount: Record<number, number>
   /** Optional topup link for purchasing codes */
@@ -180,6 +204,8 @@ export interface RedemptionRequest {
  * Payment request parameters
  */
 export interface PaymentRequest {
+  expected_pay_money?: string
+  expected_bonus_quota?: number
   /** Topup amount */
   amount: number
   /** Payment method identifier */
@@ -252,7 +278,7 @@ export type TopupStatus = 'success' | 'pending' | 'expired' | 'failed'
 /**
  * Topup billing record
  */
-export interface TopupRecord {
+export interface TopupRecord extends TopupCredits {
   /** Record ID */
   id: number
   /** User ID */
