@@ -22,6 +22,7 @@ import (
 
 // Serialize queue updates with option refreshes, including across a DB commit.
 var queueOptionMu sync.Mutex
+var topUpBonusOptionMu sync.Mutex
 
 type Option struct {
 	Key   string `json:"key" gorm:"primaryKey"`
@@ -98,6 +99,7 @@ func InitOptionMap() {
 	common.OptionMap["EpayId"] = ""
 	common.OptionMap["EpayKey"] = ""
 	common.OptionMap["Price"] = strconv.FormatFloat(operation_setting.Price, 'f', -1, 64)
+	common.OptionMap[operation_setting.TopUpBonusOptionKey] = operation_setting.DefaultTopUpBonus
 	common.OptionMap["USDExchangeRate"] = strconv.FormatFloat(operation_setting.USDExchangeRate, 'f', -1, 64)
 	common.OptionMap["MinTopUp"] = strconv.Itoa(operation_setting.MinTopUp)
 	common.OptionMap["StripeMinTopUp"] = strconv.Itoa(setting.StripeMinTopUp)
@@ -209,6 +211,8 @@ func LoadOptionsFromDatabase() error {
 	defer requestPolicyOptionMutex.Unlock()
 	passkeyOptionMutex.Lock()
 	defer passkeyOptionMutex.Unlock()
+	topUpBonusOptionMu.Lock()
+	defer topUpBonusOptionMu.Unlock()
 	options, err := AllOption()
 	if err != nil {
 		return err
@@ -218,11 +222,14 @@ func LoadOptionsFromDatabase() error {
 			common.SysError(common.LogText("invalid request policy: %s", err.Error()))
 		}
 	}()
-	queueFound := false
+	queueFound, bonusFound := false, false
 	passkeyOptions := make(map[string]string)
 	for _, option := range options {
 		if option.Key == requestqueue.OptionKey {
 			queueFound = true
+		}
+		if option.Key == operation_setting.TopUpBonusOptionKey {
+			bonusFound = true
 		}
 		if IsPasskeyDomainOption(option.Key) {
 			passkeyOptions[option.Key] = option.Value
@@ -237,6 +244,13 @@ func LoadOptionsFromDatabase() error {
 		requestqueue.Default.Configure(requestqueue.DefaultConfig())
 		common.OptionMapRWMutex.Lock()
 		delete(common.OptionMap, requestqueue.OptionKey)
+		common.OptionMapRWMutex.Unlock()
+	}
+	if !bonusFound {
+		common.OptionMapRWMutex.Lock()
+		if common.OptionMap != nil {
+			common.OptionMap[operation_setting.TopUpBonusOptionKey] = operation_setting.DefaultTopUpBonus
+		}
 		common.OptionMapRWMutex.Unlock()
 	}
 	applyPasskeyDomainOptions(passkeyOptions)
@@ -256,6 +270,10 @@ func SyncOptions(frequency int) {
 func validateOptionValue(key string, value string) error {
 	if key == requestqueue.OptionKey {
 		_, err := requestqueue.ParseConfig(value)
+		return err
+	}
+	if key == operation_setting.TopUpBonusOptionKey {
+		_, err := operation_setting.ParseTopUpBonus(value)
 		return err
 	}
 	if key == legacyAccessTokenRetireAtKey {
@@ -310,7 +328,7 @@ func validateOptionValue(key string, value string) error {
 }
 
 func UpdateOption(key string, value string) error {
-	if key == requestqueue.OptionKey {
+	if key == requestqueue.OptionKey || key == operation_setting.TopUpBonusOptionKey {
 		// Use the transactional path: never publish or report a failed write as saved.
 		return UpdateOptionsBulk(map[string]string{key: value})
 	}
@@ -355,6 +373,13 @@ func UpdateOptionsBulk(values map[string]string) error {
 		}
 		queueOptionMu.Lock()
 		defer queueOptionMu.Unlock()
+	}
+	if _, ok := values[operation_setting.TopUpBonusOptionKey]; ok {
+		if len(values) != 1 {
+			return common.NewMessage("Invalid parameters")
+		}
+		topUpBonusOptionMu.Lock()
+		defer topUpBonusOptionMu.Unlock()
 	}
 	if len(values) == 0 {
 		return nil
@@ -433,6 +458,15 @@ func updateOptionMap(key string, value string) (err error) {
 			return parseErr
 		}
 		requestqueue.Default.Configure(cfg)
+	}
+	if key == operation_setting.TopUpBonusOptionKey {
+		if _, err := operation_setting.ParseTopUpBonus(value); err != nil {
+			// Never retain a previously active campaign if an invalid row is loaded.
+			common.OptionMap[key] = operation_setting.DefaultTopUpBonus
+			return err
+		}
+		common.OptionMap[key] = value
+		return nil
 	}
 	common.OptionMap[key] = value
 
