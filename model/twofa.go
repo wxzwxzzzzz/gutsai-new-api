@@ -19,6 +19,7 @@ type TwoFA struct {
 	FailedAttempts int            `json:"failed_attempts" gorm:"default:0"`
 	LockedUntil    *time.Time     `json:"locked_until,omitempty"`
 	LastUsedAt     *time.Time     `json:"last_used_at,omitempty"`
+	LastUsedStep   int64          `json:"-" gorm:"not null;default:0"`
 	CreatedAt      time.Time      `json:"created_at"`
 	UpdatedAt      time.Time      `json:"updated_at"`
 	DeletedAt      gorm.DeletedAt `json:"-" gorm:"index"`
@@ -62,6 +63,8 @@ func IsTwoFAEnabled(userId int) (bool, error) {
 	return twoFA != nil && twoFA.IsEnabled, nil
 }
 
+// A backup code or failure reset can be working with an older snapshot.
+// Only a successful TOTP verification may advance last_used_step.
 func (t *TwoFA) updateUsageState() error {
 	if t.Id == 0 {
 		return errors.New("2FA record ID is empty")
@@ -275,30 +278,39 @@ func disableTwoFAWithAuthVersion(userId int, identity *AuthSessionIdentity) erro
 
 // ValidateTOTPAndUpdateUsage 验证TOTP并更新使用记录
 func (t *TwoFA) ValidateTOTPAndUpdateUsage(code string) (bool, error) {
-	// 检查是否被锁定
-	if t.IsLocked() {
+	return t.validateTOTPAndUpdateUsageAt(code, time.Now())
+}
+
+func (t *TwoFA) validateTOTPAndUpdateUsageAt(code string, now time.Time) (bool, error) {
+	if t.LockedUntil != nil && now.Before(*t.LockedUntil) {
 		return false, fmt.Errorf("the account is locked, retry after %v", t.LockedUntil.Format("2006-01-02 15:04:05"))
 	}
 
-	// 验证TOTP码
-	if !common.ValidateTOTPCode(t.Secret, code) {
-		// 增加失败次数
-		if err := t.IncrementFailedAttempts(); err != nil {
-			return false, err
-		}
-		return false, nil
+	step, valid := common.ValidateTOTPCodeWithStep(t.Secret, code, now)
+	if !valid || step <= t.LastUsedStep {
+		return false, t.IncrementFailedAttempts()
 	}
 
-	// 验证成功，重置失败次数并更新最后使用时间
-	now := time.Now()
+	// The database is shared even when verifiers use independent caches.
+	// Recheck lockout and step on the write, including concurrent attempts.
+	result := DB.Model(&TwoFA{}).
+		Where("id = ? AND user_id = ? AND is_enabled = ? AND last_used_step < ?", t.Id, t.UserId, true, step).
+		Where("locked_until IS NULL OR locked_until <= ?", now).
+		Updates(map[string]any{
+			"failed_attempts": 0, "locked_until": nil,
+			"last_used_at": now, "last_used_step": step,
+		})
+	if result.Error != nil {
+		return false, result.Error
+	}
+	if result.RowsAffected == 0 {
+		return false, t.IncrementFailedAttempts()
+	}
+
 	t.FailedAttempts = 0
 	t.LockedUntil = nil
 	t.LastUsedAt = &now
-
-	if err := t.updateUsageState(); err != nil {
-		return false, err
-	}
-
+	t.LastUsedStep = step
 	return true, nil
 }
 

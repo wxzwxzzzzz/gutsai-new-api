@@ -68,6 +68,10 @@ func CreateTwoFAEnrollment(identity AuthSessionIdentity, authorization *AuthFlow
 // EnableTwoFAEnrollment validates and consumes one setup in the same transaction
 // as factor activation and auth_version advancement. A bad code can be retried.
 func EnableTwoFAEnrollment(identity AuthSessionIdentity, token, code string) error {
+	return enableTwoFAEnrollment(identity, token, code, time.Now)
+}
+
+func enableTwoFAEnrollment(identity AuthSessionIdentity, token, code string, clock func() time.Time) error {
 	cleanCode, err := common.ValidateNumericCode(code)
 	if err != nil {
 		return ErrTwoFACodeInvalid
@@ -96,13 +100,18 @@ func EnableTwoFAEnrollment(identity AuthSessionIdentity, token, code string) err
 		if !hmac.Equal([]byte(payload.SecretHash), []byte(secretHash)) {
 			return ErrTwoFASetupInvalid
 		}
-		if !common.ValidateTOTPCode(pending.Secret, cleanCode) {
+		now := clock()
+		step, valid := common.ValidateTOTPCodeWithStep(pending.Secret, cleanCode, now)
+		if !valid {
 			return ErrTwoFACodeInvalid
 		}
 		if _, err := IncrementUserAuthVersionWithTx(tx, identity.UserID); err != nil {
 			return err
 		}
-		return tx.Model(&pending).Updates(map[string]any{"is_enabled": true, "failed_attempts": 0, "locked_until": nil}).Error
+		return tx.Model(&pending).Updates(map[string]any{
+			"is_enabled": true, "failed_attempts": 0, "locked_until": nil,
+			"last_used_at": now, "last_used_step": step,
+		}).Error
 	})
 	if errors.Is(err, ErrAuthFlowInvalid) || errors.Is(err, ErrAuthFlowExpired) || errors.Is(err, ErrAuthFlowConsumed) {
 		return ErrTwoFASetupInvalid

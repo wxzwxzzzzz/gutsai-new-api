@@ -7,12 +7,15 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
 )
 
 const (
+	totpPeriod = 30
+
 	// 备用码配置
 	BackupCodeLength = 8 // 备用码长度
 	BackupCodeCount  = 4 // 生成备用码数量
@@ -28,22 +31,33 @@ func GenerateTOTPSecret(accountName string) (*otp.Key, error) {
 	return totp.Generate(totp.GenerateOpts{
 		Issuer:      issuer,
 		AccountName: accountName,
-		Period:      30,
+		Period:      totpPeriod,
 		Digits:      otp.DigitsSix,
 		Algorithm:   otp.AlgorithmSHA1,
 	})
 }
 
-// ValidateTOTPCode 验证TOTP验证码
+// ValidateTOTPCode keeps the legacy one-step clock tolerance. It does not
+// consume a code. Authentication must use TwoFA.ValidateTOTPAndUpdateUsage.
 func ValidateTOTPCode(secret, code string) bool {
-	// 清理验证码格式
+	cleanCode := strings.ReplaceAll(code, " ", "")
+	return len(cleanCode) == 6 && totp.Validate(cleanCode, secret)
+}
+
+// ValidateTOTPCodeWithStep returns the current 30-second step only for a
+// valid code. Enrollment and subsequent challenges consume the same step.
+func ValidateTOTPCodeWithStep(secret, code string, at time.Time) (int64, bool) {
 	cleanCode := strings.ReplaceAll(code, " ", "")
 	if len(cleanCode) != 6 {
-		return false
+		return 0, false
 	}
-
-	// 验证验证码
-	return totp.Validate(cleanCode, secret)
+	valid, err := totp.ValidateCustom(cleanCode, secret, at, totp.ValidateOpts{
+		Period: totpPeriod, Skew: 0, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1,
+	})
+	if err != nil || !valid {
+		return 0, false
+	}
+	return at.Unix() / totpPeriod, true
 }
 
 // GenerateBackupCodes 生成备用恢复码
