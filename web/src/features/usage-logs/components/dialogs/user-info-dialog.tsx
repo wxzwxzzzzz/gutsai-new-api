@@ -16,17 +16,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useQuery } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
-import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Dialog } from '@/components/dialog'
 import { Label } from '@/components/ui/label'
 import { formatQuota, formatCompactNumber } from '@/lib/format'
-import { handleServerError } from '@/lib/handle-server-error'
+import { requireServerSuccess } from '@/lib/server-error-message'
 
 import { getUserInfo } from '../../api'
-import type { UserInfo } from '../../types'
 
 interface UserInfoDialogProps {
   userId: number | null
@@ -36,9 +35,11 @@ interface UserInfoDialogProps {
 
 function InfoItem({ label, value }: { label: string; value: string | number }) {
   return (
-    <div className='space-y-1.5'>
+    <div className='min-w-0 space-y-1.5'>
       <Label className='text-muted-foreground text-xs'>{label}</Label>
-      <div className='text-sm font-semibold'>{value}</div>
+      <div className='text-sm font-semibold wrap-anywhere select-text'>
+        {value}
+      </div>
     </div>
   )
 }
@@ -49,33 +50,20 @@ export function UserInfoDialog({
   onOpenChange,
 }: UserInfoDialogProps) {
   const { t } = useTranslation()
-  const [userInfo, setUserInfo] = useState<UserInfo | null>(null)
-  const [isLoading, setIsLoading] = useState(false)
-
-  const fetchUserInfo = useCallback(
-    async (id: number) => {
-      setIsLoading(true)
-      try {
-        const result = await getUserInfo(id)
-        if (result.success) {
-          setUserInfo(result.data || null)
-        } else {
-          handleServerError(result, t('Failed to fetch user information'))
-        }
-      } catch (error) {
-        handleServerError(error, t('Failed to fetch user information'))
-      } finally {
-        setIsLoading(false)
-      }
+  const selectedId = open ? userId : null
+  const { data: userInfo, isLoading } = useQuery({
+    queryKey: ['usage-log-user-info', selectedId],
+    enabled: !!selectedId,
+    gcTime: 0,
+    retry: false,
+    queryFn: async ({ signal }) => {
+      if (!selectedId) return null
+      const user = requireServerSuccess(
+        await getUserInfo(selectedId, signal)
+      ).data
+      return user?.id === selectedId ? user : null
     },
-    [t]
-  )
-
-  useEffect(() => {
-    if (open && userId) {
-      fetchUserInfo(userId)
-    }
-  }, [open, userId, fetchUserInfo])
+  })
 
   return (
     <Dialog
@@ -106,6 +94,11 @@ export function UserInfoDialog({
               />
             )}
           </div>
+
+          <InfoItem
+            label={t('User email address')}
+            value={userInfo.email?.trim() || '—'}
+          />
 
           {/* Balance Info */}
           <div className='grid grid-cols-2 gap-4'>

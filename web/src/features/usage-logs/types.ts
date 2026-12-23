@@ -623,6 +623,7 @@ export interface FetchLogsConfig {
 
 export interface UserInfo {
   id: number
+  email?: string | null
   username: string
   display_name?: string
   quota: number
