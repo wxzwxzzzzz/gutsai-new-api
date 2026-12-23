@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { SettingsPage } from '../components/settings-page'
-import type { AuthSettings } from '../types'
+import type { AuthSettings, SystemOption } from '../types'
 import {
   AUTH_DEFAULT_SECTION,
   getAuthSectionContent,
@@ -73,6 +73,18 @@ const defaultAuthSettings: AuthSettings = {
   'passkey.attachment_preference': '',
 }
 
+function resolveAuthSettings(
+  settings: AuthSettings,
+  raw: SystemOption[] | undefined
+): AuthSettings {
+  const value = raw?.find(
+    (option) => option.key === 'RegistrationIPLimitEnabled'
+  )?.value
+  // The backend owns the default. Do not invent a value for an older server.
+  if (value !== 'true' && value !== 'false') return settings
+  return { ...settings, RegistrationIPLimitEnabled: value === 'true' }
+}
+
 export function AuthSettings() {
   return (
     <SettingsPage
@@ -81,6 +93,7 @@ export function AuthSettings() {
       defaultSection={AUTH_DEFAULT_SECTION}
       getSectionContent={getAuthSectionContent}
       getSectionMeta={getAuthSectionMeta}
+      resolveSettings={resolveAuthSettings}
     />
   )
 }

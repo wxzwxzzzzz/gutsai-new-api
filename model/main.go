@@ -344,6 +344,7 @@ func migrateDB() error {
 		&Channel{},
 		&Token{},
 		&User{},
+		&RegistrationIPClaim{},
 		&UserSession{},
 		&AuthFlow{},
 		&ExternalIdentityClaim{},
@@ -384,6 +385,9 @@ func migrateDB() error {
 	}
 	if err := InitializeUserAuthVersions(); err != nil {
 		return err
+	}
+	if err := InitializeRegistrationIPClaims(); err != nil {
+		return fmt.Errorf("initialize registration IP claims: %w", err)
 	}
 	if err := EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()); err != nil {
 		return fmt.Errorf("initialize legacy access token deadline: %w", err)

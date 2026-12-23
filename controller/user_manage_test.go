@@ -71,7 +71,7 @@ func setupManageUserTestDB(t *testing.T) *gorm.DB {
 			}
 		}
 	})
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.AuthFlow{}, &model.TwoFA{}, &model.PasskeyCredential{}, &model.UserAccessToken{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.AuthFlow{}, &model.TwoFA{}, &model.PasskeyCredential{}, &model.UserAccessToken{}, &model.RegistrationIPClaim{}, &model.Option{}))
 	require.NoError(t, logDB.AutoMigrate(&model.Log{}, &model.AuditLog{}))
 	versionQuery := "SELECT version()"
 	if dialect == "sqlite" {
@@ -83,20 +83,227 @@ func setupManageUserTestDB(t *testing.T) *gorm.DB {
 	return db
 }
 
-func TestRegistrationIPPasswordAndManagedUsers(t *testing.T) {
-	db := setupManageUserTestDB(t)
+func setupRegistrationLimit(t *testing.T) *gin.Engine {
+	t.Helper()
 	register, password, email := common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled
-	generate := constant.GenerateDefaultToken
+	generate, options := constant.GenerateDefaultToken, common.OptionMap
 	common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = true, true, false
-	constant.GenerateDefaultToken = false
+	constant.GenerateDefaultToken, common.OptionMap = false, make(map[string]string)
 	t.Cleanup(func() {
 		common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = register, password, email
-		constant.GenerateDefaultToken = generate
+		constant.GenerateDefaultToken, common.OptionMap = generate, options
 	})
 	router := gin.New()
 	require.NoError(t, common.ConfigureTrustedProxies(router, []string{"127.0.0.1"}))
 	router.POST("/api/user/register", Register)
 	router.POST("/api/user/", middleware.AdminAuth(), CreateUser)
+	router.PUT("/api/option/", middleware.RootAuth(), UpdateOption)
+	router.GET("/api/oauth/wechat", WeChatAuth)
+	return router
+}
+
+func signupFrom(router http.Handler, name, peer, forwarded string) *httptest.ResponseRecorder {
+	body := fmt.Sprintf(`{"username":%q,"password":"signup-test-123","registration_ip":"203.0.113.99"}`, name)
+	request := httptest.NewRequest(http.MethodPost, "/api/user/register", strings.NewReader(body))
+	request.RemoteAddr = peer
+	request.Header.Set("X-Forwarded-For", forwarded)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	return response
+}
+
+func TestRegistrationIPLimitDefaultAndSwitch(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.SystemTask{}))
+	router := setupRegistrationLimit(t)
+	const key = "RegistrationIPLimitEnabled"
+	const message = "Registration is unavailable from this network. Please contact the administrator."
+	footer := common.Footer
+	t.Cleanup(func() { common.Footer = footer })
+	root := createQuotaTestOperator(t, db, common.RoleRootUser)
+	_, jwt := createAccessTokenTestSession(t, root.Id, "ip-limit")
+	require.NoError(t, model.LoadOptionsFromDatabase())
+	require.Equal(t, "true", common.OptionMap[key])
+	apply := func(enabled bool) {
+		body := fmt.Sprintf(`{"key":%q,"value":%t}`, key, enabled)
+		response := accessTokenRequest(router, http.MethodPut, "/api/option/", jwt, "", body)
+		require.True(t, decodeAPIResponse(t, response).Success)
+		// An unrelated save and a cold option reload must preserve explicit false.
+		response = accessTokenRequest(router, http.MethodPut, "/api/option/", jwt, "", `{"key":"Footer","value":"fixture"}`)
+		require.True(t, decodeAPIResponse(t, response).Success)
+		common.OptionMapRWMutex.Lock()
+		delete(common.OptionMap, key)
+		common.OptionMapRWMutex.Unlock()
+		require.NoError(t, model.LoadOptionsFromDatabase())
+		require.Equal(t, strconv.FormatBool(enabled), common.OptionMap[key])
+	}
+	for _, tc := range []struct {
+		name, peer, forwarded string
+		allowed               bool
+	}{
+		{"missing", "invalid", "192.0.2.1", false},
+		{"unspecified", "[::]:1234", "", false},
+		{"first", "192.0.2.1:1234", "203.0.113.1", true},
+		{"forged", "192.0.2.1:2222", "203.0.113.2", false},
+		{"mapped", "127.0.0.1:1234", "::ffff:192.0.2.1", false},
+		{"ipv6", "127.0.0.1:1234", "2001:0DB8:0000::1", true},
+		{"canonical", "[2001:db8::1]:4444", "", false},
+		{"same-subnet", "[2001:db8::2]:1234", "", true},
+	} {
+		res := signupFrom(router, tc.name, tc.peer, tc.forwarded)
+		require.Equal(t, tc.allowed, decodeAPIResponse(t, res).Success, tc.name)
+		if !tc.allowed {
+			assert.JSONEq(t, fmt.Sprintf(`{"success":false,"message":%q,"message_key":%q}`, message, message), res.Body.String())
+		}
+	}
+	apply(false)
+	require.Error(t, model.UpdateOptionsBulk(map[string]string{key: "true", "Footer": "fixture"}))
+	for _, name := range []string{"open1", "open2"} {
+		require.True(t, decodeAPIResponse(t, signupFrom(router, name, "192.0.2.8:1234", "")).Success)
+	}
+	apply(true)
+	require.Error(t, model.UpdateOption(key, "disabled"))
+	require.Error(t, model.UpdateOption(strings.ToLower(key), "false"))
+	assert.Equal(t, message, decodeAPIResponse(t, signupFrom(router, "reopened", "192.0.2.8:9999", "")).Message)
+	admin := model.User{Username: "admin", AffCode: "admin", Role: common.RoleAdminUser}
+	require.NoError(t, db.Create(&admin).Error)
+	_, adminJWT := createAccessTokenTestSession(t, admin.Id, "admin-create")
+	assert.Equal(t, http.StatusForbidden, accessTokenRequest(router, http.MethodPut, "/api/option/", adminJWT, "", `{"key":"RegistrationIPLimitEnabled","value":false}`).Code)
+	res := accessTokenRequest(router, http.MethodPost, "/api/user/", adminJWT, "", `{"username":"exception","password":"signup-test-123","role":1,"registration_ip":"192.0.2.8"}`)
+	require.True(t, decodeAPIResponse(t, res).Success)
+	var managed model.User
+	require.NoError(t, db.Where("username = ?", "exception").First(&managed).Error)
+	assert.Empty(t, managed.RegistrationIP)
+}
+
+func TestRegistrationIPLimitHistoryAndRollback(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	router := setupRegistrationLimit(t)
+	require.NoError(t, db.AutoMigrate(&model.UserOAuthBinding{}, &model.Token{}))
+	originalBonus := common.QuotaForNewUser
+	common.QuotaForNewUser = 1
+	t.Cleanup(func() { common.QuotaForNewUser = originalBonus })
+	for i, ip := range []string{"192.0.2.3", "::ffff:192.0.2.3", "2001:0DB8::9", "", "invalid"} {
+		name := fmt.Sprintf("legacy%d", i)
+		u := model.User{Username: name, AffCode: name, RegistrationIP: ip, Status: common.UserStatusDisabled}
+		require.NoError(t, db.Create(&u).Error)
+		if i == 2 {
+			require.NoError(t, db.Delete(&u).Error)
+		}
+	}
+	for range 2 {
+		require.NoError(t, model.InitializeRegistrationIPClaims())
+	}
+	var count int64
+	require.NoError(t, db.Model(&model.RegistrationIPClaim{}).Count(&count).Error)
+	require.EqualValues(t, 2, count)
+	for _, peer := range []string{"192.0.2.3:1234", "[2001:db8::9]:4567"} {
+		assert.Equal(t, model.ErrRegistrationIPLimit.Error(), decodeAPIResponse(t, signupFrom(router, "legacy", peer, "")).Message)
+	}
+	const peer = "192.0.2.45:4455"
+	constant.GenerateDefaultToken = true
+	t.Setenv("ACCOUNT_PASSWORD_HASH_ALGORITHM", "bcrypt")
+	request := httptest.NewRequest(http.MethodPost, "/api/user/register", strings.NewReader(fmt.Sprintf(`{"username":"retry","password":%q}`, strings.Repeat("x", 73))))
+	request.RemoteAddr = peer
+	failed := httptest.NewRecorder()
+	router.ServeHTTP(failed, request)
+	require.Equal(t, common.ErrPasswordLegacyLimit.Error(), decodeAPIResponse(t, failed).Message)
+	require.NoError(t, db.Callback().Create().After("gorm:create").Register("test:fail_initial_token", func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Dest.(*model.Token); ok {
+			tx.AddError(errors.New("synthetic private failure"))
+		}
+	}))
+	res := signupFrom(router, "retry", peer, "")
+	require.Equal(t, "Failed to create default token", decodeAPIResponse(t, res).Message)
+	require.NoError(t, db.Callback().Create().Remove("test:fail_initial_token"))
+	require.NoError(t, db.Model(&model.User{}).Where("username = ?", "retry").Count(&count).Error)
+	require.Zero(t, count)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/oauth/fixture", nil)
+	c.Request.RemoteAddr = peer
+	custom := oauth.NewGenericOAuthProvider(&model.CustomOAuthProvider{Id: 7, Name: "Fixture", Slug: "fixture"})
+	_, _, err := findOrCreateOAuthUser(c, custom, &oauth.OAuthUser{Username: "broken"}, nil, "")
+	require.Error(t, err)
+	require.NotErrorIs(t, err, model.ErrRegistrationIPLimit)
+	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Count(&count).Error)
+	assert.Zero(t, count, "failed signups must not issue rewards")
+	require.True(t, decodeAPIResponse(t, signupFrom(router, "retry", peer, "")).Success)
+	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Count(&count).Error)
+	require.EqualValues(t, 1, count)
+	assert.Equal(t, model.ErrRegistrationIPLimit.Error(), decodeAPIResponse(t, signupFrom(router, "blocked", peer, "")).Message)
+	for _, p := range []oauth.Provider{custom, &oauth.GitHubProvider{}} {
+		_, _, err := findOrCreateOAuthUser(c, p, &oauth.OAuthUser{ProviderUserID: "denied"}, nil, "")
+		require.ErrorIs(t, err, model.ErrRegistrationIPLimit)
+	}
+	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Count(&count).Error)
+	assert.EqualValues(t, 1, count, "denied signups must not issue rewards")
+	require.NoError(t, db.Model(&model.UserOAuthBinding{}).Count(&count).Error)
+	assert.Zero(t, count)
+	require.NoError(t, db.Model(&model.Token{}).Count(&count).Error)
+	assert.EqualValues(t, 1, count)
+	// No network failure or missing claim storage may allow registration.
+	require.NoError(t, db.Migrator().DropTable(&model.RegistrationIPClaim{}))
+	assert.Equal(t, model.ErrRegistrationIPLimit.Error(), decodeAPIResponse(t, signupFrom(router, "unavailable", "192.0.2.55:443", "")).Message)
+}
+
+func TestRegistrationIPLimitConcurrentProviders(t *testing.T) {
+	setupSecurityEnrollmentTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.RegistrationIPClaim{}))
+	require.NoError(t, model.LOG_DB.AutoMigrate(&model.Log{}))
+	setupRegistrationWeChat(t)
+	router := setupRegistrationLimit(t)
+	custom := oauth.NewGenericOAuthProvider(&model.CustomOAuthProvider{Id: 2, Name: "Fixture", Slug: "fixture"})
+	const peer = "192.0.2.60:1234"
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+	var results [2]error
+	for i, p := range []oauth.Provider{custom, &oauth.GitHubProvider{}} {
+		workers.Go(func() {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodGet, "/api/oauth/fixture", nil)
+			c.Request.RemoteAddr = peer
+			name := fmt.Sprintf("provider-%d", i)
+			<-start
+			_, _, results[i] = findOrCreateOAuthUser(c, p, &oauth.OAuthUser{ProviderUserID: name, Username: name}, nil, "")
+		})
+	}
+	wechat := httptest.NewRecorder()
+	workers.Go(func() {
+		req := httptest.NewRequest(http.MethodGet, "/api/oauth/wechat?code=fixture", nil)
+		req.RemoteAddr = peer
+		<-start
+		router.ServeHTTP(wechat, req)
+	})
+	close(start)
+	password := signupFrom(router, "password", peer, "")
+	workers.Wait()
+	winners := 0
+	for _, recorder := range []*httptest.ResponseRecorder{password, wechat} {
+		response := decodeAPIResponse(t, recorder)
+		if response.Success {
+			winners++
+		} else {
+			assert.Equal(t, model.ErrRegistrationIPLimit.Error(), response.Message)
+		}
+	}
+	for _, err := range results {
+		if err == nil {
+			winners++
+		} else {
+			assert.ErrorIs(t, err, model.ErrRegistrationIPLimit)
+		}
+	}
+	assert.Equal(t, 1, winners)
+	var count int64
+	require.NoError(t, model.DB.Model(&model.User{}).Where("registration_ip = ?", "192.0.2.60").Count(&count).Error)
+	require.EqualValues(t, 1, count)
+}
+
+func TestRegistrationIPPasswordAndManagedUsers(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	// Exercise the disabled policy, including the original unknown-peer case.
+	require.NoError(t, db.Create(&model.Option{Key: model.RegistrationIPLimitOption, Value: "false"}).Error)
+	router := setupRegistrationLimit(t)
 	for _, tc := range []struct{ name, remote, forwarded, want string }{
 		{"direct", "192.0.2.8:9000", "203.0.113.9", "192.0.2.8"},
 		{"proxy", "127.0.0.1:9000", "203.0.113.9, 2001:0DB8:0000::0001", "2001:db8::1"},
@@ -136,6 +343,8 @@ func TestRegistrationIPPasswordAndManagedUsers(t *testing.T) {
 
 func TestRegistrationIPProviderSignupOnly(t *testing.T) {
 	db := setupManageUserTestDB(t)
+	// Both providers deliberately register from the same IPv6 address.
+	require.NoError(t, db.Create(&model.Option{Key: model.RegistrationIPLimitOption, Value: "false"}).Error)
 	require.NoError(t, db.AutoMigrate(&model.UserOAuthBinding{}))
 	register := common.RegisterEnabled
 	common.RegisterEnabled = true
@@ -165,15 +374,8 @@ func TestRegistrationIPProviderSignupOnly(t *testing.T) {
 	require.NoError(t, db.Unscoped().Model(&model.User{}).Where("username = ?", "rollback").Count(&count).Error)
 	assert.Zero(t, count)
 
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"success":true,"data":"wechat-user"}`))
-	}))
-	t.Cleanup(upstream.Close)
-	enabled, address, token := common.WeChatAuthEnabled, common.WeChatServerAddress, common.WeChatServerToken
-	common.WeChatAuthEnabled, common.WeChatServerAddress, common.WeChatServerToken = true, upstream.URL, ""
-	t.Cleanup(func() {
-		common.WeChatAuthEnabled, common.WeChatServerAddress, common.WeChatServerToken = enabled, address, token
-	})
+	require.NoError(t, db.Where(&model.Option{Key: model.RegistrationIPLimitOption}).Delete(&model.Option{}).Error)
+	setupRegistrationWeChat(t)
 	router := gin.New()
 	router.GET("/api/oauth/wechat", WeChatAuth)
 	for _, peer := range []string{"192.0.2.30:1000", "192.0.2.31:1000"} {
@@ -187,6 +389,30 @@ func TestRegistrationIPProviderSignupOnly(t *testing.T) {
 	var stored model.User
 	require.NoError(t, db.Where("wechat_id = ?", "wechat-user").First(&stored).Error)
 	assert.Equal(t, "192.0.2.30", stored.RegistrationIP)
+	req := httptest.NewRequest(http.MethodGet, "/api/oauth/wechat?code=other", nil)
+	req.RemoteAddr = "192.0.2.30:1000"
+	res := httptest.NewRecorder()
+	router.ServeHTTP(res, req)
+	assert.Equal(t, model.ErrRegistrationIPLimit.Error(), decodeAPIResponse(t, res).Message)
+	require.NoError(t, db.Model(&model.User{}).Where("wechat_id = ?", "wechat-other").Count(&count).Error)
+	assert.Zero(t, count)
+}
+
+func setupRegistrationWeChat(t *testing.T) {
+	t.Helper()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("code") == "other" {
+			_, _ = w.Write([]byte(`{"success":true,"data":"wechat-other"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":true,"data":"wechat-user"}`))
+	}))
+	t.Cleanup(upstream.Close)
+	enabled, address, token := common.WeChatAuthEnabled, common.WeChatServerAddress, common.WeChatServerToken
+	common.WeChatAuthEnabled, common.WeChatServerAddress, common.WeChatServerToken = true, upstream.URL, ""
+	t.Cleanup(func() {
+		common.WeChatAuthEnabled, common.WeChatServerAddress, common.WeChatServerToken = enabled, address, token
+	})
 }
 
 func TestRegistrationIPOnlyRootSessionUserLists(t *testing.T) {

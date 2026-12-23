@@ -81,21 +81,29 @@ func WeChatAuth(c *gin.Context) {
 			return
 		}
 	} else {
-		if common.RegisterEnabled {
-			user.Username = "wechat_" + strconv.Itoa(model.GetMaxUserId()+1)
-			user.DisplayName = "WeChat User"
-			user.Role = common.RoleCommonUser
-			user.Status = common.UserStatusEnabled
-			user.RegistrationIP = registrationIP(c)
-
-			if err := user.Insert(0); err != nil {
-				common.ApiError(c, err)
-				return
-			}
-		} else {
+		common.OptionMapRWMutex.RLock()
+		registerEnabled := common.RegisterEnabled
+		common.OptionMapRWMutex.RUnlock()
+		if !registerEnabled {
 			common.ApiErrorT(c, "New user registration has been disabled by administrator")
 			return
 		}
+		user.Username = "wechat_" + strconv.Itoa(model.GetMaxUserId()+1)
+		user.DisplayName = "WeChat User"
+		user.Role = common.RoleCommonUser
+		user.Status = common.UserStatusEnabled
+		user.RegistrationIP = registrationIP(c)
+		if err := model.DB.Transaction(func(tx *gorm.DB) error {
+			return user.RegisterWithTx(tx, 0)
+		}); err != nil {
+			if errors.Is(err, model.ErrRegistrationIPLimit) {
+				common.ApiError(c, model.ErrRegistrationIPLimit)
+			} else {
+				common.ApiErrorT(c, "Database error, please contact the administrator")
+			}
+			return
+		}
+		user.FinishInsert(0)
 	}
 
 	if user.Status != common.UserStatusEnabled {

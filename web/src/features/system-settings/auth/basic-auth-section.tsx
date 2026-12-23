@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useMemo } from 'react'
+import { useId, useMemo } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import * as z from 'zod'
@@ -37,6 +37,7 @@ import { Textarea } from '@/components/ui/textarea'
 import {
   SettingsForm,
   SettingsSwitchContent,
+  SettingsSwitchField,
   SettingsSwitchItem,
 } from '../components/settings-form-layout'
 import { SettingsPageFormActions } from '../components/settings-page-context'
@@ -49,6 +50,7 @@ const basicAuthSchema = z.object({
   PasswordRegisterEnabled: z.boolean(),
   EmailVerificationEnabled: z.boolean(),
   RegisterEnabled: z.boolean(),
+  RegistrationIPLimitEnabled: z.boolean().optional(),
   EmailDomainRestrictionEnabled: z.boolean(),
   EmailAliasRestrictionEnabled: z.boolean(),
   EmailDomainWhitelist: z.string(),
@@ -63,6 +65,7 @@ type BasicAuthSectionProps = {
 export function BasicAuthSection({ defaultValues }: BasicAuthSectionProps) {
   const { t } = useTranslation()
   const updateOption = useUpdateOption()
+  const registrationIPLimitId = useId()
 
   const formDefaults = useMemo<BasicAuthFormValues>(
     () => ({
@@ -82,10 +85,17 @@ export function BasicAuthSection({ defaultValues }: BasicAuthSectionProps) {
 
   useResetForm(form, formDefaults)
 
+  const supportsRegistrationIPLimit =
+    typeof defaultValues.RegistrationIPLimitEnabled === 'boolean'
+  const registrationIPLimitEdited =
+    form.formState.dirtyFields.RegistrationIPLimitEnabled
+  const isSaving = form.formState.isSubmitting || updateOption.isPending
+
   const onSubmit = async (data: BasicAuthFormValues) => {
+    const { RegistrationIPLimitEnabled: ipLimit, ...otherSettings } = data
     const updates: Array<{ key: string; value: string | boolean }> = []
 
-    Object.entries(data).forEach(([key, value]) => {
+    Object.entries(otherSettings).forEach(([key, value]) => {
       if (key === 'EmailDomainWhitelist') {
         if (typeof value !== 'string') return
         const domains = value
@@ -101,8 +111,21 @@ export function BasicAuthSection({ defaultValues }: BasicAuthSectionProps) {
       }
     })
 
-    for (const update of updates) {
-      await updateOption.mutateAsync(update)
+    if (
+      supportsRegistrationIPLimit &&
+      registrationIPLimitEdited &&
+      typeof ipLimit === 'boolean' &&
+      ipLimit !== defaultValues.RegistrationIPLimitEnabled
+    ) {
+      updates.push({ key: 'RegistrationIPLimitEnabled', value: ipLimit })
+    }
+
+    try {
+      for (const update of updates) {
+        await updateOption.mutateAsync(update)
+      }
+    } catch {
+      // useUpdateOption reports the failure. Do not continue a partial save.
     }
   }
 
@@ -112,7 +135,7 @@ export function BasicAuthSection({ defaultValues }: BasicAuthSectionProps) {
         <SettingsForm onSubmit={form.handleSubmit(onSubmit)}>
           <SettingsPageFormActions
             onSave={form.handleSubmit(onSubmit)}
-            isSaving={updateOption.isPending}
+            isSaving={isSaving}
           />
           <FormField
             control={form.control}
@@ -155,6 +178,25 @@ export function BasicAuthSection({ defaultValues }: BasicAuthSectionProps) {
               </SettingsSwitchItem>
             )}
           />
+
+          {supportsRegistrationIPLimit && (
+            <FormField
+              control={form.control}
+              name='RegistrationIPLimitEnabled'
+              render={({ field }) => (
+                <SettingsSwitchField
+                  controlId={registrationIPLimitId}
+                  checked={field.value === true}
+                  onCheckedChange={field.onChange}
+                  disabled={isSaving}
+                  label={t('One registration per IP')}
+                  description={t(
+                    'Allow only one self-service registration per public IP. On a shared network, ask an administrator to create accounts. Existing users can still sign in.'
+                  )}
+                />
+              )}
+            />
+          )}
 
           <FormField
             control={form.control}

@@ -928,6 +928,7 @@ func TestOAuthLoginLegacyGitHubBindingRequiresAccountEvidence(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			setupSecurityEnrollmentTest(t)
+			require.NoError(t, model.DB.AutoMigrate(&model.RegistrationIPClaim{}))
 			previousRegister := common.RegisterEnabled
 			common.RegisterEnabled = test.registerEnabled
 			t.Cleanup(func() { common.RegisterEnabled = previousRegister })
@@ -1125,7 +1126,9 @@ func TestOAuthBindIgnoresLegacyGitHubUsernames(t *testing.T) {
 }
 
 func TestOAuthRegistrationPersistsInviter(t *testing.T) {
-	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Log{})
+	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Log{}, &model.Option{}, &model.RegistrationIPClaim{})
+	// This fixture intentionally creates several accounts without an HTTP peer.
+	require.NoError(t, db.Create(&model.Option{Key: model.RegistrationIPLimitOption, Value: "false"}).Error)
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
 	oldRedis, oldRegister := common.RedisEnabled, common.RegisterEnabled

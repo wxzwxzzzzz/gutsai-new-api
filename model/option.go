@@ -60,6 +60,7 @@ func InitOptionMap() {
 	common.OptionMap["WeChatAuthEnabled"] = strconv.FormatBool(common.WeChatAuthEnabled)
 	common.OptionMap["TurnstileCheckEnabled"] = strconv.FormatBool(common.TurnstileCheckEnabled)
 	common.OptionMap["RegisterEnabled"] = strconv.FormatBool(common.RegisterEnabled)
+	common.OptionMap[RegistrationIPLimitOption] = "true"
 	common.OptionMap["AutomaticDisableChannelEnabled"] = strconv.FormatBool(common.AutomaticDisableChannelEnabled)
 	common.OptionMap["AutomaticEnableChannelEnabled"] = strconv.FormatBool(common.AutomaticEnableChannelEnabled)
 	common.OptionMap["LogConsumeEnabled"] = strconv.FormatBool(common.LogConsumeEnabled)
@@ -233,11 +234,12 @@ func LoadOptionsFromDatabase() error {
 		}
 	}()
 	queueFound, bonusFound := false, false
-	monitorFound, qqFound := false, false
+	monitorFound, qqFound, registrationLimitFound := false, false, false
 	passkeyOptions := make(map[string]string)
 	for _, option := range options {
 		monitorFound = monitorFound || option.Key == gutsconsole.MonitorKey
 		qqFound = qqFound || option.Key == gutsconsole.QQKey
+		registrationLimitFound = registrationLimitFound || option.Key == RegistrationIPLimitOption
 		if option.Key == requestqueue.OptionKey {
 			queueFound = true
 		}
@@ -253,8 +255,11 @@ func LoadOptionsFromDatabase() error {
 			common.SysLog(common.LogText("failed to update option map: %s", err.Error()))
 		}
 	}
-	if !monitorFound || !qqFound {
+	if !monitorFound || !qqFound || !registrationLimitFound {
 		common.OptionMapRWMutex.Lock()
+		if !registrationLimitFound && common.OptionMap != nil {
+			common.OptionMap[RegistrationIPLimitOption] = "true"
+		}
 		if !monitorFound {
 			_ = gutsconsole.ApplyMonitor(gutsconsole.DefaultMonitor)
 			if common.OptionMap != nil {
@@ -294,6 +299,12 @@ func SyncOptions(frequency int) {
 }
 
 func validateOptionValue(key string, value string) error {
+	if strings.EqualFold(strings.TrimSpace(key), RegistrationIPLimitOption) {
+		if key != RegistrationIPLimitOption || (value != "true" && value != "false") {
+			return common.NewMessage("Invalid parameters")
+		}
+		return nil
+	}
 	switch key {
 	case gutsconsole.QQKey:
 		_, err := gutsconsole.ParseQQ(value)
@@ -375,7 +386,7 @@ func validateOptionValue(key string, value string) error {
 
 func UpdateOption(key string, value string) error {
 	if isAnnouncementOption(key) || key == requestqueue.OptionKey || key == operation_setting.TopUpBonusOptionKey ||
-		key == gutsconsole.QQKey || key == gutsconsole.MonitorKey {
+		key == gutsconsole.QQKey || key == gutsconsole.MonitorKey || key == RegistrationIPLimitOption {
 		// Use the transactional path: never publish or report a failed write as saved.
 		return UpdateOptionsBulk(map[string]string{key: value})
 	}
@@ -399,7 +410,7 @@ func UpdateOption(key string, value string) error {
 	// https://gorm.io/docs/update.html#Save-All-Fields
 	DB.FirstOrCreate(&option, Option{Key: key})
 	// A database collation can match a different spelling of a protected key.
-	if option.Key != key && (isAnnouncementPublicationKey(option.Key) || isAnnouncementOption(option.Key) || option.Key == gutsconsole.MonitorKey || option.Key == gutsconsole.QQKey) {
+	if option.Key != key && (isAnnouncementPublicationKey(option.Key) || isAnnouncementOption(option.Key) || option.Key == gutsconsole.MonitorKey || option.Key == gutsconsole.QQKey || option.Key == RegistrationIPLimitOption) {
 		return common.NewMessage("Invalid parameters")
 	}
 	option.Value = value
@@ -420,7 +431,8 @@ func UpdateOption(key string, value string) error {
 func UpdateOptionsBulk(values map[string]string) error {
 	_, hasGroupMonitor := values[gutsconsole.MonitorKey]
 	_, hasQQ := values[gutsconsole.QQKey]
-	if hasGroupMonitor || hasQQ {
+	_, hasRegistrationLimit := values[RegistrationIPLimitOption]
+	if hasGroupMonitor || hasQQ || hasRegistrationLimit {
 		if len(values) != 1 {
 			return common.NewMessage("Invalid parameters")
 		}
@@ -492,7 +504,7 @@ func UpdateOptionsBulk(values map[string]string) error {
 			if err := tx.FirstOrCreate(&option, Option{Key: k}).Error; err != nil {
 				return err
 			}
-			if option.Key != k && (isAnnouncementPublicationKey(option.Key) || isAnnouncementOption(option.Key) || option.Key == gutsconsole.MonitorKey || option.Key == gutsconsole.QQKey) {
+			if option.Key != k && (isAnnouncementPublicationKey(option.Key) || isAnnouncementOption(option.Key) || option.Key == gutsconsole.MonitorKey || option.Key == gutsconsole.QQKey || option.Key == RegistrationIPLimitOption || k == RegistrationIPLimitOption) {
 				return common.NewMessage("Invalid parameters")
 			}
 			option.Value = v
@@ -526,6 +538,10 @@ func updateOptionMap(key string, value string) (err error) {
 	}
 	common.OptionMapRWMutex.Lock()
 	defer common.OptionMapRWMutex.Unlock()
+	if key == RegistrationIPLimitOption {
+		common.OptionMap[key] = strconv.FormatBool(value != "false")
+		return nil
+	}
 	if key == gutsconsole.MonitorKey {
 		if err := gutsconsole.ApplyMonitor(value); err != nil {
 			common.OptionMap[key] = `{"enabled":false,"groups":[]}`

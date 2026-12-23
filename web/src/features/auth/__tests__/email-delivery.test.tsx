@@ -25,9 +25,12 @@ import {
 } from '@tanstack/react-router'
 import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import i18next from 'i18next'
+import { toast } from 'sonner'
 import { afterEach, expect, it, vi } from 'vitest'
 
 import { Toaster } from '@/components/ui/sonner'
+import zh from '@/i18n/locales/zh.json'
 import { api } from '@/lib/api'
 import { STATUS_QUERY_KEY } from '@/lib/status-query'
 
@@ -53,6 +56,7 @@ async function renderAuthPage(page: typeof SignUp, status: SystemStatus) {
 
 afterEach(() => {
   vi.unstubAllGlobals()
+  toast.dismiss()
 })
 
 it('hides registration and email delivery when registration is closed', async () => {
@@ -83,6 +87,53 @@ it('allows registration without sending mail when email verification is off', as
   await renderAuthPage(SignUp, { email_verification: false })
   expect(screen.queryByRole('button', { name: 'Send code' })).toBeNull()
   expect(screen.getByRole('button', { name: 'Create account' })).toBeEnabled()
+})
+
+it('shows the generic localized registration denial without exposing the underlying response detail', async () => {
+  const key =
+    'Registration is unavailable from this network. Please contact the administrator.'
+  const internalDetail = 'private-network-occupancy-fixture'
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: false,
+      message_key: key,
+      message: internalDetail,
+    },
+  })
+  const localeBefore = i18next.language
+  i18next.addResourceBundle('zh', 'translation', zh.translation)
+  await i18next.changeLanguage('zh')
+  try {
+    const user = userEvent.setup()
+    await renderAuthPage(SignUp, { email_verification: false })
+    await user.type(
+      screen.getByLabelText(i18next.t('Username')),
+      'signup-fixture'
+    )
+    await user.type(
+      screen.getByLabelText(i18next.t('Password')),
+      'Synthetic123!'
+    )
+    await user.type(
+      screen.getByLabelText(i18next.t('Confirm password')),
+      'Synthetic123!'
+    )
+    await user.click(
+      screen.getByRole('button', { name: i18next.t('Create account') })
+    )
+
+    expect(
+      await screen.findByText('当前网络无法注册，请联系管理员。')
+    ).toBeVisible()
+    expect(screen.queryByText(internalDetail)).not.toBeInTheDocument()
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(post.mock.calls[0][0]).toBe('/api/user/register')
+  } finally {
+    await act(async () => {
+      await i18next.changeLanguage(localeBefore)
+    })
+    i18next.removeResourceBundle('zh', 'translation')
+  }
 })
 
 it('does not offer a reset email on a direct visit when password login is off', async () => {

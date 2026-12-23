@@ -314,6 +314,10 @@ func handleOAuthLogin(c *gin.Context, provider oauth.Provider, oauthUser *oauth.
 	}
 	user, migration, err := findOrCreateOAuthUser(c, provider, oauthUser, token, payload.AffiliateCode)
 	if err != nil {
+		if errors.Is(err, model.ErrRegistrationIPLimit) {
+			common.ApiError(c, model.ErrRegistrationIPLimit)
+			return
+		}
 		if errors.Is(err, model.ErrEmailAlreadyTaken) {
 			common.ApiErrorT(c, "Email address is already in use")
 			return
@@ -476,7 +480,10 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 	}
 
 	// User doesn't exist, create new user if registration is enabled
-	if !common.RegisterEnabled {
+	common.OptionMapRWMutex.RLock()
+	registerEnabled := common.RegisterEnabled
+	common.OptionMapRWMutex.RUnlock()
+	if !registerEnabled {
 		return nil, nil, &OAuthRegistrationDisabledError{}
 	}
 
@@ -524,7 +531,7 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 		// Custom provider: create user and binding in a transaction
 		err := model.DB.Transaction(func(tx *gorm.DB) error {
 			// Create user
-			if err := user.InsertWithTx(tx, inviterId); err != nil {
+			if err := user.RegisterWithTx(tx, inviterId); err != nil {
 				return err
 			}
 
@@ -550,7 +557,7 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 		// Built-in provider: create user and update provider ID in a transaction
 		err := model.DB.Transaction(func(tx *gorm.DB) error {
 			// Create user
-			if err := user.InsertWithTx(tx, inviterId); err != nil {
+			if err := user.RegisterWithTx(tx, inviterId); err != nil {
 				return err
 			}
 
