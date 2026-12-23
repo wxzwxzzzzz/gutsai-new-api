@@ -16,73 +16,70 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { create } from 'zustand'
-import { persist } from 'zustand/middleware'
+import { createContext, useEffect, useState } from 'react'
 
-interface NotificationState {
-  // Last read Notice content signature (full trimmed message)
-  lastReadNotice: string
-  // Array of read announcement keys (id or content hash)
-  readAnnouncementKeys: string[]
-  // Timestamp of last "Close Today" action
-  closedUntilDate: string | null
+// Only the signed-in console provides this context. Public headers can display
+// history, but neither read pending versions nor initiate account requests.
+export const NotificationInbox = createContext<{
+  notices: number
+  announcements: number
+  review: (showHistory: () => void) => void
+} | null>(null)
 
-  // Actions
-  markNoticeRead: (noticeContent: string) => void
-  markAnnouncementsRead: (keys: string[]) => void
-  setClosedUntilDate: (date: string | null) => void
-  isAnnouncementRead: (key: string) => boolean
-  isNoticeClosed: () => boolean
+const DISMISSALS_KEY = 'new-api:announcement-dismissals'
+
+type Dismissals = {
+  scope?: string
+  versions: string[]
 }
 
-/**
- * Notification store for tracking read status of Notice and Announcements
- * Persists to localStorage to maintain state across sessions
- */
-export const useNotificationStore = create<NotificationState>()(
-  persist(
-    (set, get) => ({
-      lastReadNotice: '',
-      readAnnouncementKeys: [],
-      closedUntilDate: null,
-
-      markNoticeRead: (noticeContent: string) => {
-        // Persist the full trimmed content so edits beyond 100 chars register
-        const normalizedContent = noticeContent.trim()
-        set({ lastReadNotice: normalizedContent })
-      },
-
-      markAnnouncementsRead: (keys: string[]) => {
-        set((state) => ({
-          readAnnouncementKeys: [
-            ...new Set([...state.readAnnouncementKeys, ...keys]),
-          ],
-        }))
-      },
-
-      setClosedUntilDate: (date: string | null) => {
-        set({ closedUntilDate: date })
-      },
-
-      isAnnouncementRead: (key: string) => {
-        return get().readAnnouncementKeys.includes(key)
-      },
-
-      isNoticeClosed: () => {
-        const { closedUntilDate } = get()
-        if (!closedUntilDate) return false
-
-        const today = new Date().toDateString()
-        return closedUntilDate === today
-      },
-    }),
-    {
-      name: 'notification-storage',
-      partialize: (state) => ({
-        lastReadNotice: state.lastReadNotice,
-        readAnnouncementKeys: state.readAnnouncementKeys,
-        closedUntilDate: state.closedUntilDate,
-      }),
+// Use a tab-local, login-specific marker, not the session ID itself. No access
+// tokens, announcement bodies or read receipts are persisted by the client.
+async function restoreDismissals(login: string): Promise<Dismissals> {
+  let scope: string | undefined
+  try {
+    const digest = await crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(login)
+    )
+    scope = btoa(String.fromCharCode(...new Uint8Array(digest)))
+    const saved = JSON.parse(sessionStorage.getItem(DISMISSALS_KEY) || 'null')
+    if (saved?.scope === scope && Array.isArray(saved.versions)) {
+      return { scope, versions: saved.versions }
     }
-  )
-)
+  } catch {
+    // Storage and Web Crypto can be unavailable. Keep dismissals in memory.
+  }
+  return { scope, versions: [] }
+}
+
+export function useAnnouncementDismissals(login: string) {
+  const [dismissals, setDismissals] = useState<Dismissals | null>(null)
+  useEffect(() => {
+    let active = true
+    void restoreDismissals(login).then((saved) => {
+      if (active) setDismissals(saved)
+    })
+    return () => {
+      active = false
+    }
+  }, [login])
+
+  const dismiss = (versions: string[]) => {
+    const next = {
+      scope: dismissals?.scope,
+      versions: [
+        ...new Set([...(dismissals?.versions ?? []), ...versions]),
+      ].slice(-101),
+    }
+    setDismissals(next)
+    if (!next.scope) return
+    try {
+      sessionStorage.setItem(DISMISSALS_KEY, JSON.stringify(next))
+    } catch {
+      // The current tab still remembers the dismissal.
+    }
+  }
+
+  return { dismissed: dismissals?.versions, dismiss }
+}

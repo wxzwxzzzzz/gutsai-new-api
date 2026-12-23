@@ -31,15 +31,18 @@ import {
   screen,
   waitFor,
 } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import type { ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { checkIsActive } from '@/components/layout/lib/url-utils'
 import { invalidateModelPricing } from '@/features/model-pricing/api'
+import { SidebarModulesCard } from '@/features/profile/components/sidebar-modules-card'
 import {
   parseSidebarModulesAdmin,
   serializeSidebarModulesAdmin,
 } from '@/features/system-settings/maintenance/config'
+import { SidebarModulesSection } from '@/features/system-settings/maintenance/sidebar-modules-section'
 import {
   MODEL_PRICING_ISSUES_QUERY_KEY,
   type ModelPricingIssue,
@@ -66,19 +69,43 @@ afterEach(() => {
   useAuthStore.getState().auth.reset()
 })
 
-function sidebarFor(admin?: object, user?: object, canConfigure = true) {
+function sidebarFor(
+  admin?: object,
+  user?: object,
+  canConfigure = true,
+  monitorEnabled = true
+) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
   client.setQueryData(['status'], {
     SidebarModulesAdmin: admin ? JSON.stringify(admin) : '',
   })
-  useAuthStore.getState().auth.setUser({
-    id: 1,
-    username: 'alice',
-    role: 1,
-    permissions: { sidebar_settings: canConfigure },
-    sidebar_modules: user ? JSON.stringify(user) : '',
+  client.setQueryData(['console-features', 1], {
+    monitor_enabled: monitorEnabled,
+    qq_group: null,
+  })
+  useAuthStore.getState().auth.setBundle({
+    user: {
+      id: 1,
+      username: 'alice',
+      role: 1,
+      permissions: { sidebar_settings: canConfigure },
+      sidebar_modules: user ? JSON.stringify(user) : '',
+    },
+    access_token: 'fixture',
+    token_type: 'Bearer',
+    access_expires_at: 2550000000,
+    session: {
+      sid: 'sidebar',
+      current: true,
+      login_method: 'fixture',
+      ip: '',
+      user_agent: '',
+      created_at: 1,
+      last_active_at: 1,
+      expires_at: 2550000000,
+    },
   })
   function Wrapper(props: { children: ReactNode }) {
     return (
@@ -91,8 +118,80 @@ function sidebarFor(admin?: object, user?: object, canConfigure = true) {
     () => useSidebarConfig(useSidebarData().navGroups),
     { wrapper: Wrapper }
   )
-  return result
+  return { ...result, Wrapper }
 }
+
+describe('group monitor sidebar entry', () => {
+  it('places an enabled monitor between the dashboard and keys for legacy configurations', () => {
+    const { result } = sidebarFor({ console: { enabled: true, detail: true } })
+    const items =
+      result.current.find((group) => group.id === 'general')?.items ?? []
+    const index = items.findIndex((item) => item.url === '/group-monitor')
+    expect(items[index - 1].url).toBe('/dashboard/models')
+    expect(items[index + 1].url).toBe('/keys')
+    expect(checkIsActive('/group-monitor', items[index])).toBe(true)
+  })
+
+  it.each([
+    [false, undefined, undefined],
+    [true, { console: { enabled: false } }, undefined],
+    [true, { console: { monitor: false } }, { console: { monitor: true } }],
+    [true, undefined, { console: { monitor: false } }],
+  ])(
+    'respects feature, administrator and user visibility (%j, %j, %j)',
+    (enabled, admin, user) => {
+      const { result } = sidebarFor(admin, user, true, enabled)
+      expect(
+        result.current.flatMap((group) => group.items).map((item) => item.url)
+      ).not.toContain('/group-monitor')
+    }
+  )
+
+  it('keeps the monitor setting independent of the dashboard after saving sidebar settings', () => {
+    const config = parseSidebarModulesAdmin('{"console":{"detail":false}}')
+    expect(config.console.monitor).toBe(true)
+    config.console.monitor = false
+    const saved = parseSidebarModulesAdmin(serializeSidebarModulesAdmin(config))
+    expect(saved.console.monitor).toBe(false)
+  })
+
+  it('disables the monitor visibility switch together with the console section', async () => {
+    const { Wrapper } = sidebarFor()
+    const config = parseSidebarModulesAdmin('{}')
+    render(
+      <SidebarModulesSection
+        config={config}
+        initialSerialized={serializeSidebarModulesAdmin(config)}
+      />,
+      { wrapper: Wrapper }
+    )
+    const toggle = screen.getByRole('switch', { name: 'Group monitor' })
+    expect(toggle).toBeChecked()
+    await userEvent.click(screen.getByRole('switch', { name: 'Console area' }))
+    expect(toggle).toHaveAttribute('aria-disabled', 'true')
+  })
+
+  it('applies the signed-in user’s monitor preference immediately after saving', async () => {
+    const { result, Wrapper } = sidebarFor()
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: { success: true, data: {} },
+    })
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    render(<SidebarModulesCard />, { wrapper: Wrapper })
+    await userEvent.click(screen.getByRole('switch', { name: 'Group monitor' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    expect(put).toHaveBeenCalledWith('/api/user/self', {
+      sidebar_modules: '{"console":{"monitor":false}}',
+    })
+    await waitFor(() =>
+      expect(
+        result.current.flatMap((group) => group.items).map((item) => item.url)
+      ).not.toContain('/group-monitor')
+    )
+  })
+})
 
 describe('security sidebar visibility', () => {
   it('old configurations show Security & Access immediately after Profile and keep API Keys', () => {

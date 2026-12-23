@@ -37,6 +37,7 @@ const defaultSiteSettings: SiteSettings = {
   'legal.user_agreement': '',
   'legal.privacy_policy': '',
   HeaderNavModules: '',
+  GutsQQGroup: '',
   SidebarModulesAdmin: '',
 }
 

@@ -17,8 +17,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useEffect, useMemo, useRef } from 'react'
-import { useForm } from 'react-hook-form'
+import { useMemo } from 'react'
+import { useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import * as z from 'zod'
@@ -52,9 +52,15 @@ import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 import { useResetForm } from '../hooks/use-reset-form'
 import { useUpdateOption } from '../hooks/use-update-option'
+import { GroupMonitorSettings } from '../operations/GroupMonitorSettings'
+import {
+  groupMonitorSchema,
+  parseGroupMonitorOption,
+} from '../operations/lib/group-monitor'
 import { safeNumberFieldProps } from '../utils/numeric-field'
 
 const monitoringSchema = z.object({
+  GutsGroupMonitor: groupMonitorSchema.nullable(),
   perf_metrics_setting: z.object({
     enabled: z.boolean(),
     flush_interval: z.coerce.number().min(1),
@@ -67,6 +73,7 @@ type MonitoringFormInput = z.input<typeof monitoringSchema>
 type MonitoringFormValues = z.output<typeof monitoringSchema>
 
 type FlatMonitoringDefaults = {
+  GutsGroupMonitor: string
   'perf_metrics_setting.enabled': boolean
   'perf_metrics_setting.flush_interval': number
   'perf_metrics_setting.bucket_time': 'minute' | '5min' | 'hour'
@@ -79,7 +86,8 @@ type MonitoringSettingsSectionProps = {
 
 const buildFormDefaults = (
   defaults: MonitoringSettingsSectionProps['defaultValues']
-): MonitoringFormInput => ({
+): MonitoringFormValues => ({
+  GutsGroupMonitor: parseGroupMonitorOption(defaults.GutsGroupMonitor),
   perf_metrics_setting: {
     enabled: defaults['perf_metrics_setting.enabled'],
     flush_interval: defaults['perf_metrics_setting.flush_interval'],
@@ -88,21 +96,10 @@ const buildFormDefaults = (
   },
 })
 
-const normalizeDefaults = (
-  defaults: MonitoringSettingsSectionProps['defaultValues']
-): FlatMonitoringDefaults => ({
-  'perf_metrics_setting.enabled': defaults['perf_metrics_setting.enabled'],
-  'perf_metrics_setting.flush_interval':
-    defaults['perf_metrics_setting.flush_interval'],
-  'perf_metrics_setting.bucket_time':
-    defaults['perf_metrics_setting.bucket_time'],
-  'perf_metrics_setting.retention_days':
-    defaults['perf_metrics_setting.retention_days'],
-})
-
 const normalizeFormValues = (
   values: MonitoringFormValues
 ): FlatMonitoringDefaults => ({
+  GutsGroupMonitor: JSON.stringify(values.GutsGroupMonitor),
   'perf_metrics_setting.enabled': values.perf_metrics_setting.enabled,
   'perf_metrics_setting.flush_interval':
     values.perf_metrics_setting.flush_interval,
@@ -116,13 +113,6 @@ export function MonitoringSettingsSection({
 }: MonitoringSettingsSectionProps) {
   const { t } = useTranslation()
   const updateOption = useUpdateOption()
-  const baselineRef = useRef<FlatMonitoringDefaults>(
-    normalizeDefaults(defaultValues)
-  )
-  const baselineSerializedRef = useRef<string>(
-    JSON.stringify(normalizeDefaults(defaultValues))
-  )
-
   const formDefaults = useMemo(
     () => buildFormDefaults(defaultValues),
     [defaultValues]
@@ -135,36 +125,44 @@ export function MonitoringSettingsSection({
 
   useResetForm(form, formDefaults)
 
-  useEffect(() => {
-    const normalized = normalizeDefaults(defaultValues)
-    const serialized = JSON.stringify(normalized)
-    if (serialized === baselineSerializedRef.current) return
-    baselineRef.current = normalized
-    baselineSerializedRef.current = serialized
-  }, [defaultValues])
-
-  const perfMetricsEnabled = form.watch('perf_metrics_setting.enabled')
+  const perfMetricsEnabled = useWatch({
+    control: form.control,
+    name: 'perf_metrics_setting.enabled',
+  })
 
   const onSubmit = async (values: MonitoringFormValues) => {
+    if (updateOption.isPending) return
+    const saved = monitoringSchema.safeParse(form.formState.defaultValues)
+    const baseline = normalizeFormValues(
+      saved.success ? saved.data : formDefaults
+    )
     const normalized = normalizeFormValues(values)
     const updates = (
       Object.keys(normalized) as Array<keyof FlatMonitoringDefaults>
-    ).filter((key) => normalized[key] !== baselineRef.current[key])
+    ).filter(
+      (key) =>
+        (key !== 'GutsGroupMonitor' || values.GutsGroupMonitor !== null) &&
+        normalized[key] !== baseline[key]
+    )
 
     if (updates.length === 0) {
       toast.info(t('No changes to save'))
       return
     }
 
-    for (const key of updates) {
-      await updateOption.mutateAsync({
-        key,
-        value: normalized[key],
-      })
+    try {
+      for (const key of updates) {
+        await updateOption.mutateAsync({
+          key,
+          value: normalized[key],
+        })
+      }
+    } catch {
+      // useUpdateOption reports the error. Keep the form available for retry.
+      return
     }
 
-    baselineRef.current = normalized
-    baselineSerializedRef.current = JSON.stringify(normalized)
+    form.reset(values)
   }
 
   return (
@@ -173,7 +171,7 @@ export function MonitoringSettingsSection({
         <SettingsForm onSubmit={form.handleSubmit(onSubmit)}>
           <SettingsPageFormActions
             onSave={form.handleSubmit(onSubmit)}
-            isSaving={updateOption.isPending}
+            isSaving={form.formState.isSubmitting || updateOption.isPending}
           />
           <p className='text-muted-foreground text-xs'>
             {t(
@@ -276,6 +274,18 @@ export function MonitoringSettingsSection({
               )}
             />
           </div>
+          <FormField
+            control={form.control}
+            name='GutsGroupMonitor'
+            render={({ field }) => (
+              <GroupMonitorSettings
+                value={field.value}
+                onChange={field.onChange}
+                collecting={perfMetricsEnabled}
+                saving={form.formState.isSubmitting || updateOption.isPending}
+              />
+            )}
+          />
         </SettingsForm>
       </Form>
     </SettingsSection>

@@ -1,8 +1,10 @@
 package console_setting
 
 import (
+	"maps"
 	"net/url"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -164,6 +166,48 @@ func GetApiInfo() []map[string]any {
 	return getJSONList(GetConsoleSetting().ApiInfo)
 }
 
+// AnnouncementEntry is the editing identity and display data from the original
+// list. A nonce requests a new publication; it is never a receipt version.
+type AnnouncementEntry struct {
+	ID, NotifyNonce      string
+	ImplicitID           bool
+	Content, Extra, Type string
+	PublishDate          time.Time
+}
+
+func announcementID(value any, index int) (string, bool) {
+	// The existing editor assigns a one-based ID to legacy rows on load.
+	if value == nil || value == float64(0) || value == "" {
+		return strconv.Itoa(index + 1), true
+	}
+	switch id := value.(type) {
+	case string:
+		if len(id) <= 128 && strings.TrimSpace(id) != "" {
+			return id, false
+		}
+	case float64:
+		if id > 0 && id <= 1<<53-1 && id == float64(int64(id)) {
+			return strconv.FormatInt(int64(id), 10), false
+		}
+	}
+	return "", false
+}
+
+func AnnouncementEntries(raw string) []AnnouncementEntry {
+	list := getJSONList(raw)
+	entries := make([]AnnouncementEntry, 0, len(list))
+	for i, item := range list {
+		entry := AnnouncementEntry{PublishDate: getPublishTime(item)}
+		entry.ID, entry.ImplicitID = announcementID(item["id"], i)
+		entry.NotifyNonce, _ = item["notifyNonce"].(string)
+		entry.Content, _ = item["content"].(string)
+		entry.Extra, _ = item["extra"].(string)
+		entry.Type, _ = item["type"].(string)
+		entries = append(entries, entry)
+	}
+	return entries
+}
+
 func validateAnnouncements(announcementsStr string) error {
 	list, err := parseJSONArray(announcementsStr, "Invalid announcements format: {{error}}")
 	if err != nil {
@@ -175,9 +219,20 @@ func validateAnnouncements(announcementsStr string) error {
 	validTypes := map[string]bool{
 		"default": true, "ongoing": true, "success": true, "warning": true, "error": true,
 	}
+	ids := make(map[string]bool, len(list))
 	for i, ann := range list {
+		id, _ := announcementID(ann["id"], i)
+		if id == "" || ids[id] {
+			return common.NewMessage("Announcement #{{index}} has an invalid or duplicate ID", map[string]any{"index": i + 1})
+		}
+		ids[id] = true
+		if value, exists := ann["notifyNonce"]; exists {
+			if nonce, ok := value.(string); !ok || len(nonce) > 128 || (nonce != "" && strings.TrimSpace(nonce) == "") {
+				return common.NewMessage("Invalid parameters")
+			}
+		}
 		content, ok := ann["content"].(string)
-		if !ok || content == "" {
+		if !ok || strings.TrimSpace(content) == "" {
 			return common.NewMessage("Announcement #{{index}} is missing the content field", map[string]any{"index": i + 1})
 		}
 		publishDateAny, exists := ann["publishDate"]
@@ -250,8 +305,23 @@ func getPublishTime(item map[string]any) time.Time {
 
 func GetAnnouncements() []map[string]any {
 	list := getJSONList(GetConsoleSetting().Announcements)
-	sort.SliceStable(list, func(i, j int) bool {
-		return getPublishTime(list[i]).After(getPublishTime(list[j]))
+	now := time.Now()
+	list = slices.DeleteFunc(list, func(item map[string]any) bool {
+		date := getPublishTime(item)
+		return date.IsZero() || date.After(now)
+	})
+	for _, item := range list {
+		// /api/status is public. Never echo editing or receipt metadata.
+		maps.DeleteFunc(item, func(key string, _ any) bool {
+			switch key {
+			case "id", "content", "publishDate", "type", "extra", "title", "link":
+				return false
+			}
+			return true
+		})
+	}
+	slices.SortStableFunc(list, func(a, b map[string]any) int {
+		return getPublishTime(b).Compare(getPublishTime(a))
 	})
 	return list
 }

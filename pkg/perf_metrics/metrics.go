@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/gutsconsole"
 	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
 
 	"github.com/bytedance/gopkg/util/gopool"
@@ -122,9 +124,20 @@ func RecordImmediateTaskResult(info *relaycommon.RelayInfo, result *relaycommon.
 	Record(sample)
 }
 
+// Options are applied under OptionMapRWMutex, including changes to the
+// global collection switch and bucket duration.
+func metricsSetting() perf_metrics_setting.PerfMetricsSetting {
+	common.OptionMapRWMutex.RLock()
+	defer common.OptionMapRWMutex.RUnlock()
+	return perf_metrics_setting.GetSetting()
+}
+
 func Record(sample Sample) {
-	setting := perf_metrics_setting.GetSetting()
-	if !setting.Enabled || sample.Model == "" {
+	if !metricsSetting().Enabled {
+		ResetGroupMonitor()
+		return
+	}
+	if sample.Model == "" {
 		return
 	}
 	if sample.Group == "" {
@@ -134,16 +147,25 @@ func Record(sample Sample) {
 		sample.LatencyMs = 0
 	}
 
+	now := time.Now().Unix()
 	key := bucketKey{
 		model:    sample.Model,
 		group:    sample.Group,
-		bucketTs: bucketStart(time.Now().Unix()),
+		bucketTs: bucketStart(now),
 	}
 	actual, _ := hotBuckets.LoadOrStore(key, &atomicBucket{})
-	actual.(*atomicBucket).add(sample)
-	gopool.Go(func() {
-		recordRedis(key, sample)
-	})
+	delta := actual.(*atomicBucket).add(sample)
+	monitor := gutsconsole.ReadMonitor()
+	if !monitor.Enabled {
+		ResetGroupMonitor()
+	} else if len(monitor.Groups) == 0 || slices.Contains(monitor.Groups, sample.Group) {
+		groupMonitor.record(now, sample.Group, sample.Model, delta)
+	}
+	if common.RedisEnabled && common.RDB != nil {
+		gopool.Go(func() {
+			recordRedis(key, sample)
+		})
+	}
 }
 
 // queryWindow covers the current partial hour plus the preceding complete
@@ -423,7 +445,9 @@ func allowedGroupSet(groups []string) map[string]struct{} {
 }
 
 func bucketStart(ts int64) int64 {
+	common.OptionMapRWMutex.RLock()
 	bucketSeconds := perf_metrics_setting.GetBucketSeconds()
+	common.OptionMapRWMutex.RUnlock()
 	if bucketSeconds <= 0 {
 		bucketSeconds = 3600
 	}
@@ -435,6 +459,11 @@ func mergeCounters(merged map[bucketKey]counters, key bucketKey, value counters)
 		return
 	}
 	current := merged[key]
+	current.merge(value)
+	merged[key] = current
+}
+
+func (current *counters) merge(value counters) {
 	current.requestCount += value.requestCount
 	current.successCount += value.successCount
 	current.totalLatencyMs += value.totalLatencyMs
@@ -442,7 +471,6 @@ func mergeCounters(merged map[bucketKey]counters, key bucketKey, value counters)
 	current.ttftCount += value.ttftCount
 	current.outputTokens += value.outputTokens
 	current.generationMs += value.generationMs
-	merged[key] = current
 }
 
 func buildQueryResult(modelName string, merged map[bucketKey]counters) QueryResult {

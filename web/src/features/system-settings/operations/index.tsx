@@ -20,6 +20,7 @@ import { useStatus } from '@/hooks/use-status'
 
 import { SettingsPage } from '../components/settings-page'
 import type { OperationsSettings } from '../types'
+import { DEFAULT_GROUP_MONITOR } from './lib/group-monitor'
 import {
   OPERATIONS_DEFAULT_SECTION,
   getOperationsSectionContent,
@@ -64,6 +65,7 @@ const defaultOperationsSettings: OperationsSettings = {
   'perf_metrics_setting.flush_interval': 5,
   'perf_metrics_setting.bucket_time': 'hour',
   'perf_metrics_setting.retention_days': 0,
+  GutsGroupMonitor: DEFAULT_GROUP_MONITOR,
 }
 
 export function OperationsSettings() {

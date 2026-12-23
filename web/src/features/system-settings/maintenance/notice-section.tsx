@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
+import { useQueryClient } from '@tanstack/react-query'
 import { useEffect } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
@@ -25,12 +26,14 @@ import * as z from 'zod'
 import {
   Form,
   FormControl,
+  FormDescription,
   FormField,
   FormItem,
   FormLabel,
   FormMessage,
 } from '@/components/ui/form'
 import { Textarea } from '@/components/ui/textarea'
+import { refreshAnnouncements } from '@/features/announcements/api'
 
 import { SettingsForm } from '../components/settings-form-layout'
 import { SettingsPageFormActions } from '../components/settings-page-context'
@@ -49,6 +52,7 @@ type NoticeSectionProps = {
 
 export function NoticeSection({ defaultValue }: NoticeSectionProps) {
   const { t } = useTranslation()
+  const client = useQueryClient()
   const updateOption = useUpdateOption()
   const form = useForm<NoticeFormValues>({
     resolver: zodResolver(noticeSchema),
@@ -61,15 +65,18 @@ export function NoticeSection({ defaultValue }: NoticeSectionProps) {
     form.reset({ Notice: defaultValue ?? '' })
   }, [defaultValue, form])
 
-  const onSubmit = async (values: NoticeFormValues) => {
-    const normalized = values.Notice ?? ''
-    if (normalized === (defaultValue ?? '')) {
-      return
-    }
-    await updateOption.mutateAsync({
-      key: 'Notice',
-      value: normalized,
-    })
+  const onSubmit = (values: NoticeFormValues) => {
+    if (!form.formState.isDirty || updateOption.isPending) return
+    const value = values.Notice?.trim() ? values.Notice : ''
+    updateOption.mutate(
+      { key: 'Notice', value },
+      {
+        onSuccess: () => {
+          form.reset({ Notice: value })
+          refreshAnnouncements(client, 'notice')
+        },
+      }
+    )
   }
 
   return (
@@ -79,6 +86,7 @@ export function NoticeSection({ defaultValue }: NoticeSectionProps) {
           <SettingsPageFormActions
             onSave={form.handleSubmit(onSubmit)}
             isSaving={updateOption.isPending}
+            isSaveDisabled={!form.formState.isDirty}
             saveLabel='Save notice'
           />
           <FormField
@@ -90,12 +98,18 @@ export function NoticeSection({ defaultValue }: NoticeSectionProps) {
                 <FormControl>
                   <Textarea
                     rows={8}
+                    disabled={updateOption.isPending}
                     placeholder={t(
                       'Planned maintenance on Friday at 22:00 UTC...'
                     )}
                     {...field}
                   />
                 </FormControl>
+                <FormDescription>
+                  {t(
+                    'Saving changed content notifies users again. Clear the text and save to withdraw the notice.'
+                  )}
+                </FormDescription>
                 <FormMessage />
               </FormItem>
             )}

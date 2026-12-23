@@ -23,6 +23,7 @@ import {
   CreditCard,
   FileText,
   FlaskConical,
+  HeartPulse,
   Key,
   LayoutDashboard,
   ListTodo,
@@ -41,6 +42,7 @@ import {
 import { useTranslation } from 'react-i18next'
 
 import type { SidebarBadges, SidebarData } from '@/components/layout/types'
+import { useConsoleFeatures } from '@/hooks/use-console-features'
 import { ROLE } from '@/lib/roles'
 
 /**
@@ -51,6 +53,7 @@ import { ROLE } from '@/lib/roles'
  */
 export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
   const { t } = useTranslation()
+  const { monitorEnabled } = useConsoleFeatures()
 
   return {
     navGroups: [
@@ -84,6 +87,15 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             url: '/dashboard/models',
             icon: LayoutDashboard,
           },
+          ...(monitorEnabled
+            ? [
+                {
+                  title: t('Group monitor'),
+                  url: '/group-monitor',
+                  icon: HeartPulse,
+                },
+              ]
+            : []),
           {
             title: t('API Keys'),
             url: '/keys',

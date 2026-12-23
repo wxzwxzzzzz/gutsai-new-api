@@ -17,28 +17,22 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
+import { useQueryClient } from '@tanstack/react-query'
+import type { TFunction } from 'i18next'
 import { Plus, Trash2, Save } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { nanoid } from 'nanoid'
+import { useMemo, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import * as z from 'zod'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StaticDataTable } from '@/components/data-table/static/static-data-table'
 import { StaticRowActions } from '@/components/data-table/static/static-row-actions'
 import { DateTimePicker } from '@/components/datetime-picker'
 import { Dialog } from '@/components/dialog'
 import { StatusBadge } from '@/components/status-badge'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
@@ -60,17 +54,20 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
+import { refreshAnnouncements } from '@/features/announcements/api'
 import { toIntlLocale } from '@/i18n/languages'
+import { getAnnouncementColorClass } from '@/lib/colors'
 import dayjs from '@/lib/dayjs'
 import { formatTimestampRelative } from '@/lib/format'
-import { handleServerError } from '@/lib/handle-server-error'
+import { cn } from '@/lib/utils'
 
 import { SettingsSwitchField } from '../components/settings-form-layout'
 import { SettingsSection } from '../components/settings-section'
 import { useUpdateOption } from '../hooks/use-update-option'
 
 type Announcement = {
-  id: number
+  id: number | string
+  notifyNonce?: string
   content: string
   publishDate: string
   type: 'default' | 'ongoing' | 'success' | 'warning' | 'error'
@@ -82,55 +79,39 @@ type AnnouncementsSectionProps = {
   data: string
 }
 
-const announcementSchema = z.object({
-  content: z
-    .string()
-    .min(1, 'Content is required')
-    .max(500, 'Content must be less than 500 characters'),
-  publishDate: z.string().min(1, 'Publish date is required'),
-  type: z.enum(['default', 'ongoing', 'success', 'warning', 'error']),
-  extra: z
-    .string()
-    .max(100, 'Extra must be less than 100 characters')
-    .optional(),
-})
+function announcementSchema(t: TFunction) {
+  return z.object({
+    content: z
+      .string()
+      .max(500, t('Enter at most {{count}} characters', { count: 500 }))
+      .refine((content) => !!content.trim(), t('This field is required')),
+    publishDate: z.iso.datetime({
+      offset: true,
+      error: t('Select publish date'),
+    }),
+    type: z.enum(['default', 'ongoing', 'success', 'warning', 'error']),
+    notifyAgain: z.boolean(),
+    extra: z
+      .string()
+      .max(100, t('Enter at most {{count}} characters', { count: 100 }))
+      .optional(),
+  })
+}
 
-type AnnouncementFormValues = z.infer<typeof announcementSchema>
+type AnnouncementFormValues = z.infer<ReturnType<typeof announcementSchema>>
 
 const ANNOUNCEMENT_FORM_ID = 'announcement-form'
 
-const typeOptions = [
-  {
-    value: 'default',
-    label: 'Default',
-    color: 'bg-gray-500',
-    badgeVariant: 'neutral' as const,
-  },
-  {
-    value: 'ongoing',
-    label: 'Ongoing',
-    color: 'bg-blue-500',
-    badgeVariant: 'info' as const,
-  },
-  {
-    value: 'success',
-    label: 'Success',
-    color: 'bg-green-500',
-    badgeVariant: 'success' as const,
-  },
-  {
-    value: 'warning',
-    label: 'Warning',
-    color: 'bg-orange-500',
-    badgeVariant: 'warning' as const,
-  },
-  {
-    value: 'error',
-    label: 'Error',
-    color: 'bg-red-500',
-    badgeVariant: 'danger' as const,
-  },
-]
+function parseAnnouncements(data: string): Announcement[] {
+  try {
+    const entries = JSON.parse(data || '[]')
+    if (!Array.isArray(entries)) return []
+    // The server uses one-based IDs for legacy entries without an ID.
+    return entries.map((item, index) => ({ ...item, id: item.id || index + 1 }))
+  } catch {
+    return []
+  }
+}
 
 export function AnnouncementsSection({
   enabled,
@@ -138,58 +119,67 @@ export function AnnouncementsSection({
 }: AnnouncementsSectionProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const client = useQueryClient()
   const updateOption = useUpdateOption()
-  const [announcements, setAnnouncements] = useState<Announcement[]>([])
+  const [source, setSource] = useState({ data, enabled })
+  const [announcements, setAnnouncements] = useState(() =>
+    parseAnnouncements(data)
+  )
+  const [saved, setSaved] = useState(announcements)
   const [isEnabled, setIsEnabled] = useState(enabled)
-  const [hasChanges, setHasChanges] = useState(false)
-  const [selectedIds, setSelectedIds] = useState<number[]>([])
+  const [selectedIds, setSelectedIds] = useState<Announcement['id'][]>([])
   const [showDialog, setShowDialog] = useState(false)
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
   const [editingAnnouncement, setEditingAnnouncement] =
     useState<Announcement | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<'single' | 'batch'>('single')
+  const savedById = useMemo(
+    () => new Map(saved.map((item) => [item.id, item])),
+    [saved]
+  )
+  const hasChanges = announcements !== saved
+  const typeOptions = [
+    { value: 'default', label: t('Default'), badgeVariant: 'neutral' },
+    { value: 'ongoing', label: t('Ongoing'), badgeVariant: 'info' },
+    { value: 'success', label: t('Success'), badgeVariant: 'success' },
+    { value: 'warning', label: t('Warning'), badgeVariant: 'warning' },
+    { value: 'error', label: t('Error'), badgeVariant: 'danger' },
+  ] as const
 
+  const schema = useMemo(() => announcementSchema(t), [t])
   const form = useForm<AnnouncementFormValues>({
-    resolver: zodResolver(announcementSchema),
+    resolver: zodResolver(schema),
     defaultValues: {
       content: '',
-      publishDate: new Date().toISOString(),
+      publishDate: '',
       type: 'default',
       extra: '',
+      notifyAgain: false,
     },
   })
 
-  useEffect(() => {
-    try {
-      const parsed = JSON.parse(data || '[]')
-      if (Array.isArray(parsed)) {
-        setAnnouncements(
-          parsed.map((item, idx) => ({
-            ...item,
-            id: item.id || idx + 1,
-          }))
-        )
+  // A switch-only save must not clear edits still awaiting Save Settings.
+  if (source.data !== data || source.enabled !== enabled) {
+    setSource({ data, enabled })
+    if (source.enabled !== enabled) setIsEnabled(enabled)
+    if (source.data !== data) {
+      const entries = parseAnnouncements(data)
+      setSaved(entries)
+      setAnnouncements(entries)
+      setSelectedIds([])
+    }
+  }
+
+  const handleToggleEnabled = (checked: boolean) => {
+    updateOption.mutate(
+      { key: 'console_setting.announcements_enabled', value: checked },
+      {
+        onSuccess: () => {
+          setIsEnabled(checked)
+          refreshAnnouncements(client, 'announcement')
+        },
       }
-    } catch {
-      setAnnouncements([])
-    }
-  }, [data])
-
-  useEffect(() => {
-    setIsEnabled(enabled)
-  }, [enabled])
-
-  const handleToggleEnabled = async (checked: boolean) => {
-    try {
-      await updateOption.mutateAsync({
-        key: 'console_setting.announcements_enabled',
-        value: checked,
-      })
-      setIsEnabled(checked)
-      toast.success(t('Setting saved'))
-    } catch (error) {
-      handleServerError(error, t('Failed to update setting'))
-    }
+    )
   }
 
   const handleAdd = () => {
@@ -199,6 +189,7 @@ export function AnnouncementsSection({
       publishDate: new Date().toISOString(),
       type: 'default',
       extra: '',
+      notifyAgain: false,
     })
     setShowDialog(true)
   }
@@ -208,8 +199,12 @@ export function AnnouncementsSection({
     form.reset({
       content: announcement.content,
       publishDate: announcement.publishDate,
-      type: announcement.type,
+      type: announcement.type || 'default',
       extra: announcement.extra || '',
+      notifyAgain:
+        savedById.has(announcement.id) &&
+        savedById.get(announcement.id)?.notifyNonce !==
+          announcement.notifyNonce,
     })
     setShowDialog(true)
   }
@@ -234,14 +229,13 @@ export function AnnouncementsSection({
       setAnnouncements((prev) =>
         prev.filter((item) => item.id !== editingAnnouncement.id)
       )
-      setHasChanges(true)
+      setSelectedIds((ids) => ids.filter((id) => id !== editingAnnouncement.id))
       toast.success(t('Announcement deleted. Click "Save Settings" to apply.'))
     } else if (deleteTarget === 'batch') {
       setAnnouncements((prev) =>
         prev.filter((item) => !selectedIds.includes(item.id))
       )
       setSelectedIds([])
-      setHasChanges(true)
       toast.success(
         t('{{count}} announcements deleted. Click "Save Settings" to apply.', {
           count: selectedIds.length,
@@ -253,40 +247,56 @@ export function AnnouncementsSection({
   }
 
   const handleSubmitForm = (values: AnnouncementFormValues) => {
+    const { notifyAgain, ...fields } = values
     if (editingAnnouncement) {
+      const updated = { ...editingAnnouncement, ...fields }
+      const original = savedById.get(updated.id)
+      if (original) {
+        if (!notifyAgain) {
+          updated.notifyNonce = original.notifyNonce
+        } else if (updated.notifyNonce === original.notifyNonce) {
+          updated.notifyNonce = nanoid()
+        }
+      }
       setAnnouncements((prev) =>
-        prev.map((item) =>
-          item.id === editingAnnouncement.id ? { ...item, ...values } : item
-        )
+        prev.map((item) => (item.id === updated.id ? updated : item))
       )
       toast.success(t('Announcement updated. Click "Save Settings" to apply.'))
     } else {
-      const newId = Math.max(...announcements.map((item) => item.id), 0) + 1
-      setAnnouncements((prev) => [...prev, { id: newId, ...values }])
+      // Keep numeric IDs compatible with the legacy editor, even when the
+      // highest existing row was deleted in this same unsaved batch.
+      const used = new Set(
+        [...saved, ...announcements].map((item) => String(item.id))
+      )
+      let id = dayjs().valueOf()
+      while (used.has(String(id))) id++
+      const added = { id, ...fields, notifyNonce: nanoid() }
+      setAnnouncements((prev) => [...prev, added])
       toast.success(t('Announcement added. Click "Save Settings" to apply.'))
     }
-    setHasChanges(true)
     setShowDialog(false)
   }
 
-  const handleSaveAll = async () => {
-    try {
-      await updateOption.mutateAsync({
+  const handleSaveAll = () => {
+    updateOption.mutate(
+      {
         key: 'console_setting.announcements',
         value: JSON.stringify(announcements),
-      })
-      setHasChanges(false)
-      toast.success(t('Announcements saved successfully'))
-    } catch (error) {
-      handleServerError(error, t('Failed to save announcements'))
-    }
+      },
+      {
+        onSuccess: () => {
+          setSaved(announcements)
+          refreshAnnouncements(client, 'announcement')
+        },
+      }
+    )
   }
 
   const toggleSelectAll = (checked: boolean) => {
     setSelectedIds(checked ? announcements.map((item) => item.id) : [])
   }
 
-  const toggleSelectOne = (id: number, checked: boolean) => {
+  const toggleSelectOne = (id: Announcement['id'], checked: boolean) => {
     setSelectedIds((prev) =>
       checked ? [...prev, id] : prev.filter((item) => item !== id)
     )
@@ -303,39 +313,53 @@ export function AnnouncementsSection({
   return (
     <SettingsSection title={t('Announcements')}>
       <div className='space-y-4'>
-        <div className='flex flex-wrap items-center justify-between gap-2'>
-          <div className='flex flex-wrap items-center gap-2'>
-            <Button onClick={handleAdd} size='sm'>
-              <Plus className='mr-2 h-4 w-4' />
-              {t('Add Announcement')}
-            </Button>
-            <Button
-              onClick={handleBatchDelete}
-              size='sm'
-              variant='destructive'
-              disabled={selectedIds.length === 0}
-            >
-              <Trash2 className='mr-2 h-4 w-4' />
-              {t('Delete (')}
-              {selectedIds.length})
-            </Button>
-            <Button
-              onClick={handleSaveAll}
-              size='sm'
-              variant='secondary'
-              disabled={!hasChanges || updateOption.isPending}
-            >
-              <Save className='mr-2 h-4 w-4' />
-              {updateOption.isPending ? t('Saving...') : t('Save Settings')}
-            </Button>
-          </div>
-          <SettingsSwitchField
-            checked={isEnabled}
-            onCheckedChange={handleToggleEnabled}
-            label={t('Enabled')}
-            className='py-0'
-          />
+        <SettingsSwitchField
+          controlId='announcements-enabled'
+          checked={isEnabled}
+          onCheckedChange={handleToggleEnabled}
+          disabled={updateOption.isPending}
+          label={t('Enabled')}
+          description={t(
+            'Turning this off hides the list and pauses its reminders without confirming them. The system notice is separate.'
+          )}
+          className='py-0'
+        />
+        <div className='flex flex-wrap items-center gap-2'>
+          <Button
+            onClick={handleAdd}
+            size='sm'
+            disabled={updateOption.isPending || announcements.length >= 100}
+          >
+            <Plus data-icon='inline-start' />
+            {t('Add Announcement')}
+          </Button>
+          <Button
+            onClick={handleBatchDelete}
+            size='sm'
+            variant='destructive'
+            disabled={selectedIds.length === 0 || updateOption.isPending}
+          >
+            <Trash2 data-icon='inline-start' />
+            {t('Delete (')}
+            {selectedIds.length})
+          </Button>
+          <Button
+            onClick={handleSaveAll}
+            size='sm'
+            variant='secondary'
+            disabled={!hasChanges || updateOption.isPending}
+          >
+            <Save data-icon='inline-start' />
+            {updateOption.isPending ? t('Saving...') : t('Save Settings')}
+          </Button>
         </div>
+        <p className='text-muted-foreground text-sm'>
+          {t(
+            'Click “Save Settings” to publish new announcements at the selected time or withdraw deleted ones.'
+          )}
+          {announcements.length >= 100 &&
+            t('Announcements cannot exceed 100 entries')}
+        </p>
 
         <StaticDataTable
           data={sortedAnnouncements}
@@ -348,6 +372,7 @@ export function AnnouncementsSection({
               id: 'select',
               header: (
                 <Checkbox
+                  aria-label={t('Select all')}
                   checked={
                     selectedIds.length === announcements.length &&
                     announcements.length > 0
@@ -358,6 +383,7 @@ export function AnnouncementsSection({
               className: 'w-12',
               cell: (announcement) => (
                 <Checkbox
+                  aria-label={t('Select row')}
                   checked={selectedIds.includes(announcement.id)}
                   onCheckedChange={(checked) =>
                     toggleSelectOne(announcement.id, checked as boolean)
@@ -369,7 +395,21 @@ export function AnnouncementsSection({
               id: 'content',
               header: t('Content'),
               cellClassName: 'max-w-xs truncate',
-              cell: (announcement) => announcement.content,
+              cell: (announcement) => (
+                <>
+                  {savedById.has(announcement.id) &&
+                    savedById.get(announcement.id)?.notifyNonce !==
+                      announcement.notifyNonce && (
+                      <StatusBadge
+                        variant='info'
+                        label={t('Will notify again')}
+                        copyable={false}
+                        className='me-2'
+                      />
+                    )}
+                  {announcement.content}
+                </>
+              ),
             },
             {
               id: 'publish-date',
@@ -398,7 +438,7 @@ export function AnnouncementsSection({
                 <StatusBadge
                   label={
                     typeOptions.find((opt) => opt.value === announcement.type)
-                      ?.label
+                      ?.label ?? t('Default')
                   }
                   variant={
                     typeOptions.find((opt) => opt.value === announcement.type)
@@ -422,6 +462,8 @@ export function AnnouncementsSection({
                   editLabel={t('Edit')}
                   deleteLabel={t('Delete')}
                   menuLabel={t('Open menu')}
+                  editDisabled={updateOption.isPending}
+                  deleteDisabled={updateOption.isPending}
                   onEdit={() => handleEdit(announcement)}
                   onDelete={() => handleDelete(announcement)}
                 />
@@ -486,6 +528,23 @@ export function AnnouncementsSection({
                 </FormItem>
               )}
             />
+            {editingAnnouncement && savedById.has(editingAnnouncement.id) && (
+              <FormField
+                control={form.control}
+                name='notifyAgain'
+                render={({ field }) => (
+                  <SettingsSwitchField
+                    controlId='announcement-notify-again'
+                    checked={field.value}
+                    onCheckedChange={field.onChange}
+                    label={t('Edit and notify again')}
+                    description={t(
+                      'Ordinary edits do not repeat the reminder. Turn this on and save the list to notify everyone again.'
+                    )}
+                  />
+                )}
+              />
+            )}
             <FormField
               control={form.control}
               name='publishDate'
@@ -522,7 +581,10 @@ export function AnnouncementsSection({
                       label: (
                         <div className='flex items-center gap-2'>
                           <div
-                            className={`h-3 w-3 rounded-full ${option.color}`}
+                            className={cn(
+                              'size-3 rounded-full',
+                              getAnnouncementColorClass(option.value)
+                            )}
                           />
                           {option.label}
                         </div>
@@ -544,7 +606,10 @@ export function AnnouncementsSection({
                           <SelectItem key={option.value} value={option.value}>
                             <div className='flex items-center gap-2'>
                               <div
-                                className={`h-3 w-3 rounded-full ${option.color}`}
+                                className={cn(
+                                  'size-3 rounded-full',
+                                  getAnnouncementColorClass(option.value)
+                                )}
                               />
                               {option.label}
                             </div>
@@ -582,26 +647,21 @@ export function AnnouncementsSection({
         </Form>
       </Dialog>
 
-      <AlertDialog open={showDeleteDialog} onOpenChange={setShowDeleteDialog}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t('Are you sure?')}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {deleteTarget === 'single'
-                ? t('This announcement will be removed from the list.')
-                : t('{{count}} announcements will be removed from the list.', {
-                    count: selectedIds.length,
-                  })}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t('Cancel')}</AlertDialogCancel>
-            <AlertDialogAction variant='destructive' onClick={confirmDelete}>
-              {t('Delete')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        destructive
+        open={showDeleteDialog}
+        onOpenChange={setShowDeleteDialog}
+        title={t('Are you sure?')}
+        desc={
+          deleteTarget === 'single'
+            ? t('This announcement will be removed from the list.')
+            : t('{{count}} announcements will be removed from the list.', {
+                count: selectedIds.length,
+              })
+        }
+        confirmText={t('Delete')}
+        handleConfirm={confirmDelete}
+      />
     </SettingsSection>
   )
 }

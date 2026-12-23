@@ -62,6 +62,16 @@ export function useUpdateOption() {
         // Always refresh system-options
         queryClient.invalidateQueries({ queryKey: ['system-options'] })
 
+        if (
+          variables.key === 'GutsQQGroup' ||
+          variables.key === 'GutsGroupMonitor'
+        ) {
+          void queryClient.invalidateQueries({ queryKey: ['console-features'] })
+          if (variables.key === 'GutsGroupMonitor') {
+            void queryClient.invalidateQueries({ queryKey: ['group-monitor'] })
+          }
+        }
+
         // If updating frontend-display-related config, also refresh status
         if (STATUS_RELATED_KEYS.has(variables.key)) {
           queryClient.invalidateQueries({ queryKey: ['status'] })

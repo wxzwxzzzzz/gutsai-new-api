@@ -59,6 +59,10 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/verify":                    accessTokenAnyRule,
 
 	// router/api-router.go: /api/user (self)
+	"GET /api/user/console-features":               accessTokenSessionRule,
+	"GET /api/user/group-monitor":                  accessTokenSessionRule,
+	"GET /api/user/announcements":                  accessTokenSessionRule,
+	"POST /api/user/announcements/ack":             accessTokenSessionRule,
 	"GET /api/user/sessions":                       accessTokenSessionRule,
 	"DELETE /api/user/sessions/:sid":               accessTokenSessionRule,
 	"POST /api/user/sessions/revoke-others":        accessTokenSessionRule,

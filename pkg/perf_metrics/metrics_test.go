@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,6 +13,8 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/gutsconsole"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -379,4 +382,204 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestGroupMonitorCompletedMinutes(t *testing.T) {
+	end := time.Date(2026, 12, 23, 0, 37, 0, 0, time.UTC).Unix()
+	start := end - 3600
+	cfg := gutsconsole.MonitorConfig{Enabled: true, Groups: []string{"west", "private", "east"}}
+	visible := map[string][]string{"east": {"fast", "slow", "sparse"}, "west": {"idle"}, "other": {"fast"}}
+	ring := monitorRing{capacity: maxMonitorPairs}
+	ring.record(start, "east", "fast", counters{
+		requestCount: 20, successCount: 18, totalLatencyMs: 2000,
+		ttftCount: 2, ttftSumMs: 200, outputTokens: 160, generationMs: 2000,
+	})
+	ring.record(start+75, "east", "hidden", counters{requestCount: 100})
+	ring.record(start+120, "east", "sparse", counters{
+		requestCount: 3, successCount: 2, totalLatencyMs: 600,
+		ttftCount: 2, ttftSumMs: 100, outputTokens: 40, generationMs: 3000,
+	})
+	ring.record(end-1, "east", "slow", counters{requestCount: 5, totalLatencyMs: 3000})
+	ring.record(end, "east", "fast", counters{requestCount: 10, successCount: 7})
+	// Delayed writes from an expired minute cannot overwrite the current slot.
+	ring.record(start-1, "east", "fast", counters{requestCount: 99})
+	ring.record(start, "private", "fast", counters{requestCount: 10})
+
+	result := ring.query(end+35, cfg, true, visible, true)
+	assert.Equal(t, start, result.WindowStart)
+	assert.Equal(t, end, result.WindowEnd)
+	assert.Equal(t, end+35, result.UpdatedAt)
+	require.Len(t, result.Groups, 2)
+	assert.Equal(t, "west", result.Groups[0].Group)
+	assert.Equal(t, "empty", result.Groups[0].State)
+	assert.Equal(t, new(int64(0)), result.Groups[0].SampleCount)
+	g := result.Groups[1]
+	assert.Equal(t, "east", g.Group)
+	assert.Equal(t, MonitorSummary{
+		MonitorPoint: MonitorPoint{State: "warn", SampleCount: new(int64(28)), SuccessRate: new(71.43)},
+		AvgTtftMs:    new(int64(75)), AvgLatencyMs: new(int64(200)), AvgTps: new(40.0),
+	}, g.MonitorSummary)
+	require.Len(t, g.Series, 60)
+	assert.Equal(t, MonitorPoint{State: "good", SampleCount: new(int64(20)), SuccessRate: new(90.0)}, g.Series[0])
+	assert.Equal(t, MonitorPoint{State: "empty", SampleCount: new(int64(0))}, g.Series[1])
+	assert.Equal(t, MonitorPoint{State: "insufficient", SampleCount: new(int64(3))}, g.Series[2])
+	assert.Equal(t, MonitorPoint{State: "bad", SampleCount: new(int64(5)), SuccessRate: new(0.0)}, g.Series[59])
+	require.Len(t, g.Models, 3)
+	assert.Equal(t, new(80.0), g.Models[0].AvgTps)
+	assert.Equal(t, new(int64(600)), g.Models[1].AvgLatencyMs)
+	assert.Nil(t, g.Models[1].AvgTps)
+	assert.Nil(t, g.Models[1].AvgTtftMs)
+	assert.Equal(t, MonitorSummary{MonitorPoint: g.Series[2]}, g.Models[2].MonitorSummary)
+
+	member, err := common.Marshal(ring.query(end+35, cfg, true, visible, false))
+	require.NoError(t, err)
+	for _, forbidden := range []string{"sample_count", "request_count", "success_count", "output_tokens", "hidden", "private", "other"} {
+		assert.NotContains(t, string(member), forbidden)
+	}
+	assert.Contains(t, string(member), `"success_rate":null`)
+	assert.Contains(t, string(member), `"avg_ttft_ms":null`)
+	assert.Contains(t, string(member), `"avg_tps":null`)
+	assert.Contains(t, string(member), `"avg_latency_ms":null`)
+
+	next := ring.query(end+60, cfg, true, visible, true).Groups[1]
+	assert.Equal(t, MonitorPoint{State: "warn", SampleCount: new(int64(10)), SuccessRate: new(70.0)}, next.Series[59])
+	assert.Equal(t, new(int64(18)), next.SampleCount)
+	assert.Equal(t, "empty", ring.query(end+61*60, cfg, true, visible, true).Groups[1].State)
+	restarted := monitorRing{capacity: maxMonitorPairs}
+	assert.Equal(t, "empty", restarted.query(end+35, cfg, true, visible, true).Groups[1].State)
+	assert.Empty(t, restarted.query(end+35, cfg, true, nil, true).Groups)
+}
+
+func TestGroupMonitorBoundedWindowAndLateSample(t *testing.T) {
+	ring := monitorRing{capacity: 1}
+	cfg := gutsconsole.MonitorConfig{Enabled: true}
+	visible := map[string][]string{"live": {"a", "b"}}
+	const end = 7200
+	ring.record(end-1, "live", "a", counters{requestCount: 4, successCount: 4})
+	ring.record(end-1, "live", "b", counters{requestCount: 10})
+	first := ring.query(end, cfg, true, visible, true).Groups[0]
+	assert.Equal(t, "insufficient", first.State)
+	assert.Equal(t, "empty", first.Models[1].State)
+
+	// Capacity does not stop an active pair. A late arrival must refresh
+	// even a window already served to an earlier viewer.
+	ring.record(end-1, "live", "a", counters{requestCount: 1})
+	updated := ring.query(end, cfg, true, visible, false).Groups[0]
+	assert.Equal(t, MonitorPoint{State: "warn", SuccessRate: new(80.0)}, updated.Series[59])
+	assert.Equal(t, "insufficient", first.State)
+
+	ring.record(end+3600, "live", "b", counters{requestCount: 5})
+	next := ring.query(end+3660, cfg, true, visible, true).Groups[0]
+	assert.Equal(t, "empty", next.Models[0].State)
+	assert.Equal(t, "bad", next.Models[1].State)
+	assert.Equal(t, new(int64(5)), next.SampleCount)
+}
+
+func TestGroupMonitorConcurrentLowVolumeModels(t *testing.T) {
+	ring := monitorRing{capacity: maxMonitorPairs}
+	cfg := gutsconsole.MonitorConfig{Enabled: true}
+	visible := map[string][]string{"live": {"a", "b"}}
+	const end = 3600
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+	for i := range 5 {
+		workers.Go(func() {
+			<-start
+			ring.record(end-1, "live", visible["live"][i%2], counters{requestCount: 1, successCount: 1, totalLatencyMs: 500})
+		})
+	}
+	var concurrent GroupMonitorResult
+	workers.Go(func() {
+		<-start
+		concurrent = ring.query(end, cfg, true, visible, true)
+	})
+	close(start)
+	workers.Wait()
+
+	for _, view := range []GroupMonitorResult{concurrent, ring.query(end, cfg, true, visible, true)} {
+		require.Len(t, view.Groups, 1)
+		g := view.Groups[0]
+		assert.Equal(t, g.MonitorPoint, g.Series[59])
+		require.Len(t, g.Models, 2)
+		assert.Equal(t, *g.SampleCount, *g.Models[0].SampleCount+*g.Models[1].SampleCount)
+	}
+	g := ring.query(end, cfg, true, visible, false).Groups[0]
+	assert.Equal(t, MonitorPoint{State: "good", SuccessRate: new(100.0)}, g.Series[59])
+	assert.Equal(t, new(int64(500)), g.AvgLatencyMs)
+	for _, m := range g.Models {
+		assert.Equal(t, MonitorSummary{MonitorPoint: MonitorPoint{State: "insufficient"}}, m.MonitorSummary)
+	}
+}
+
+func TestGroupMonitorReusesOriginalSamplesAndSwitches(t *testing.T) {
+	previous := config.GlobalConfig.ExportAllConfigs()
+	hotBuckets.Clear()
+	ResetGroupMonitor()
+	t.Cleanup(func() {
+		hotBuckets.Clear()
+		ResetGroupMonitor()
+		require.NoError(t, gutsconsole.ApplyMonitor(gutsconsole.DefaultMonitor))
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			"perf_metrics_setting.enabled":     previous["perf_metrics_setting.enabled"],
+			"perf_metrics_setting.bucket_time": previous["perf_metrics_setting.bucket_time"],
+		}))
+	})
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"perf_metrics_setting.enabled": "true", "perf_metrics_setting.bucket_time": "hour",
+	}))
+	require.NoError(t, gutsconsole.ApplyMonitor(`{"enabled":true,"groups":["final"]}`))
+	start := time.Now().Add(-time.Second)
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "client-name", TokenGroup: "auto", UsingGroup: "final", RetryIndex: 2,
+		StartTime: start, FirstResponseTime: start.Add(100 * time.Millisecond), IsStream: true,
+	}
+	RecordRelayResult(t.Context(), info, nil)
+	RecordRelayResult(t.Context(), info, types.NewError(errors.New("quota"), types.ErrorCodeInsufficientUserQuota))
+	RecordRelayResult(t.Context(), info, types.InitOpenAIError("context_length_exceeded", 400))
+	info.StreamStatus = relaycommon.NewStreamStatus()
+	info.StreamStatus.RequireTerminal()
+	info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+	RecordRelayResult(t.Context(), info, nil)
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	RecordRelayResult(canceled, info, nil)
+	RecordImmediateTaskResult(info, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess})
+	RecordTaskResult(&model.Task{
+		Status: model.TaskStatusSuccess, Group: "final", Properties: model.Properties{OriginModelName: "client-name"},
+		SubmitTime: start.Unix(), FinishTime: start.Unix() + 1,
+	}, &relaycommon.TaskInfo{TotalTokens: 40})
+	Record(Sample{Group: "final", Model: "client-name", Success: true, OutputTokens: 100, GenerationMs: 0})
+	Record(Sample{Group: "auto", Model: "client-name"})
+	Record(Sample{Group: "excluded", Model: "client-name"})
+	visible := map[string][]string{"final": {"client-name"}, "excluded": {"client-name"}, "auto": {"client-name"}}
+	now := time.Now().Unix() + 120
+	view := groupMonitor.query(now, gutsconsole.MonitorConfig{Enabled: true}, true, visible, true)
+	require.Len(t, view.Groups, 2)
+	assert.Equal(t, "empty", view.Groups[0].State)
+	g := view.Groups[1]
+	assert.Equal(t, MonitorPoint{State: "warn", SuccessRate: new(80.0), SampleCount: new(int64(5))}, g.MonitorPoint)
+	assert.Equal(t, new(int64(100)), g.AvgTtftMs)
+	assert.Equal(t, new(40.0), g.AvgTps)
+	legacy := mergedHotBuckets()
+	assert.Equal(t, int64(5), legacy[bucketKey{model: "client-name", group: "final"}].requestCount)
+	assert.Equal(t, int64(1), legacy[bucketKey{model: "client-name", group: "auto"}].requestCount)
+	assert.Equal(t, int64(1), legacy[bucketKey{model: "client-name", group: "excluded"}].requestCount)
+
+	require.NoError(t, gutsconsole.ApplyMonitor(`{"enabled":false,"groups":[]}`))
+	Record(Sample{Group: "final", Model: "client-name"})
+	assert.False(t, QueryGroupMonitor(visible, true, true).Enabled)
+	assert.Equal(t, int64(6), mergedHotBuckets()[bucketKey{model: "client-name", group: "final"}].requestCount)
+	require.NoError(t, gutsconsole.ApplyMonitor(gutsconsole.DefaultMonitor))
+	assert.Equal(t, "empty", groupMonitor.query(now, gutsconsole.ReadMonitor(), true, visible, true).Groups[1].State)
+
+	Record(Sample{Group: "final", Model: "client-name"})
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": "false"}))
+	Record(Sample{Group: "final", Model: "client-name"})
+	stopped := QueryGroupMonitor(visible, true, true)
+	assert.True(t, stopped.Enabled)
+	assert.False(t, stopped.Collecting)
+	assert.Empty(t, stopped.Groups)
+	assert.Equal(t, int64(7), mergedHotBuckets()[bucketKey{model: "client-name", group: "final"}].requestCount)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": "true"}))
+	assert.Equal(t, "empty", groupMonitor.query(now, gutsconsole.ReadMonitor(), true, visible, true).Groups[1].State)
 }

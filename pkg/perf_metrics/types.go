@@ -111,22 +111,23 @@ type atomicBucket struct {
 	generationMs   atomic.Int64
 }
 
-func (b *atomicBucket) add(sample Sample) {
-	b.requestCount.Add(1)
+// add returns the exact increment applied to the original performance bucket.
+// The local minute monitor consumes it once, never a flush or Redis snapshot.
+func (b *atomicBucket) add(sample Sample) counters {
+	delta := counters{requestCount: 1, totalLatencyMs: max(sample.LatencyMs, 0)}
 	if sample.Success {
-		b.successCount.Add(1)
-	}
-	if sample.LatencyMs > 0 {
-		b.totalLatencyMs.Add(sample.LatencyMs)
+		delta.successCount = 1
 	}
 	if sample.HasTtft && sample.TtftMs >= 0 {
-		b.ttftSumMs.Add(sample.TtftMs)
-		b.ttftCount.Add(1)
+		delta.ttftSumMs = sample.TtftMs
+		delta.ttftCount = 1
 	}
 	if sample.OutputTokens > 0 && sample.GenerationMs > 0 {
-		b.outputTokens.Add(sample.OutputTokens)
-		b.generationMs.Add(sample.GenerationMs)
+		delta.outputTokens = sample.OutputTokens
+		delta.generationMs = sample.GenerationMs
 	}
+	b.addCounters(delta)
+	return delta
 }
 
 func (b *atomicBucket) snapshot() counters {

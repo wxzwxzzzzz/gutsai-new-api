@@ -141,6 +141,7 @@ export type SystemTaskFilters = {
 }
 
 export type SiteSettings = {
+  GutsQQGroup: string
   Notice: string
   SystemName: string
   Logo: string
@@ -362,6 +363,7 @@ export type BillingSettings = {
 }
 
 export type OperationsSettings = {
+  GutsGroupMonitor: string
   DefaultCollapseSidebar: boolean
   DemoSiteEnabled: boolean
   SelfUseModeEnabled: boolean

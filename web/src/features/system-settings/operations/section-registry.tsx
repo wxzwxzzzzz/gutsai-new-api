@@ -26,6 +26,7 @@ import { RequestQueueSection } from '../maintenance/request-queue-section'
 import { UpdateCheckerSection } from '../maintenance/update-checker-section'
 import type { OperationsSettings } from '../types'
 import { createSectionRegistry } from '../utils/section-registry'
+import { DEFAULT_GROUP_MONITOR } from './lib/group-monitor'
 
 const OPERATIONS_SECTIONS = [
   {
@@ -55,6 +56,7 @@ const OPERATIONS_SECTIONS = [
             settings['perf_metrics_setting.bucket_time'] ?? 'hour',
           'perf_metrics_setting.retention_days':
             settings['perf_metrics_setting.retention_days'] ?? 0,
+          GutsGroupMonitor: settings.GutsGroupMonitor ?? DEFAULT_GROUP_MONITOR,
         }}
       />
     ),

@@ -22,12 +22,15 @@ import { NotificationPopover } from '@/components/notification-popover'
 import { ProfileDropdown } from '@/components/profile-dropdown'
 import { Search } from '@/components/search'
 import { SystemUpdateAction } from '@/features/system-update/system-update-action'
+import { useConsoleFeatures } from '@/hooks/use-console-features'
 import { useNotifications } from '@/hooks/use-notifications'
 import { useTopNavLinks } from '@/hooks/use-top-nav-links'
+import { cn } from '@/lib/utils'
 
 import { defaultTopNavLinks } from '../config/top-nav.config'
 import type { TopNavLink } from '../types'
 import { Header } from './header'
+import { QQGroupEntry } from './QQGroupEntry'
 import { SystemBrand } from './system-brand'
 import { TopNav } from './top-nav'
 
@@ -107,6 +110,7 @@ export function AppHeader({
   // Prioritize dynamically generated links from backend
   const dynamicLinks = useTopNavLinks()
   const links = dynamicLinks.length > 0 ? dynamicLinks : navLinks
+  const { qqGroup } = useConsoleFeatures()
 
   // Notifications hook
   const notifications = useNotifications()
@@ -123,14 +127,32 @@ export function AppHeader({
       ) : null}
 
       {rightContent ?? (
-        <div className='ms-auto flex shrink-0 items-center gap-1 sm:gap-2'>
+        <div
+          className={cn(
+            'ms-auto flex shrink-0 items-center gap-1 sm:gap-2',
+            qqGroup &&
+              'max-[410px]:gap-0 max-[410px]:[&>button]:size-7 sm:max-w-[calc(100%-8rem)]'
+          )}
+        >
+          <QQGroupEntry group={qqGroup} />
           {showTopNav && (
             <div className='me-1 hidden lg:block'>
-              <TopNav links={links} />
+              <TopNav
+                links={links}
+                className={cn(
+                  qqGroup && 'whitespace-nowrap lg:max-xl:[&>a]:text-xs'
+                )}
+              />
             </div>
           )}
           {showSearch && (
-            <Search className='w-8 flex-none [&>span]:hidden sm:[&>span]:inline' />
+            <Search
+              className={cn(
+                'w-8 flex-none [&>span]:hidden sm:[&>span]:inline',
+                qqGroup &&
+                  'lg:max-xl:w-8 lg:max-xl:pe-0 lg:max-xl:[&>kbd]:hidden lg:max-xl:[&>span]:hidden xl:max-2xl:w-40'
+              )}
+            />
           )}
           {showNotifications && (
             <NotificationPopover

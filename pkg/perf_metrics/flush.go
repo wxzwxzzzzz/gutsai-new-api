@@ -11,9 +11,11 @@ import (
 
 func flushLoop() {
 	for {
+		common.OptionMapRWMutex.RLock()
 		interval := perf_metrics_setting.GetFlushIntervalMinutes()
+		common.OptionMapRWMutex.RUnlock()
 		time.Sleep(time.Duration(interval) * time.Minute)
-		setting := perf_metrics_setting.GetSetting()
+		setting := metricsSetting()
 		if !setting.Enabled {
 			continue
 		}

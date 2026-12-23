@@ -71,6 +71,7 @@ const SITE_SECTIONS = [
         <HeaderNavigationSection
           config={headerNavConfig}
           initialSerialized={headerNavSerialized}
+          qqGroupOption={settings.GutsQQGroup}
         />
       )
     },

@@ -32,6 +32,7 @@ import {
 import { IconBadge } from '@/components/ui/icon-badge'
 import { Switch } from '@/components/ui/switch'
 import { parseSidebarModulesAdmin } from '@/features/system-settings/maintenance/config'
+import { useConsoleFeatures } from '@/hooks/use-console-features'
 import { useStatus } from '@/hooks/use-status'
 import { api } from '@/lib/api'
 import { handleServerError } from '@/lib/handle-server-error'
@@ -54,6 +55,7 @@ type SectionDef = {
 export function SidebarModulesCard() {
   const { t } = useTranslation()
   const { status } = useStatus()
+  const { monitorEnabled } = useConsoleFeatures()
   const [loading, setLoading] = useState(false)
   const [config, setConfig] = useState<SidebarModulesConfig>({})
   const currentUser = useAuthStore((s) => s.auth.user)
@@ -87,6 +89,15 @@ export function SidebarModulesCard() {
           title: t('Dashboard'),
           description: t('System data statistics'),
         },
+        ...(monitorEnabled
+          ? [
+              {
+                key: 'monitor',
+                title: t('Group monitor'),
+                description: t('Traffic and model performance by group'),
+              },
+            ]
+          : []),
         {
           key: 'token',
           title: t('Token Management'),
@@ -281,6 +292,7 @@ export function SidebarModulesCard() {
                       </p>
                     </div>
                     <Switch
+                      aria-label={mod.title}
                       checked={config[section.key]?.[mod.key] !== false}
                       onCheckedChange={(v) =>
                         toggleModule(section.key, mod.key, v)

@@ -13,6 +13,8 @@ import (
 	"github.com/QuantumNous/new-api/pkg/requestqueue"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/console_setting"
+	"github.com/QuantumNous/new-api/setting/gutsconsole"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/performance_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -20,7 +22,8 @@ import (
 	"gorm.io/gorm"
 )
 
-// Serialize queue updates with option refreshes, including across a DB commit.
+// Serialize option updates with database refreshes, including across a DB commit.
+var consoleFeaturesMu sync.Mutex
 var queueOptionMu sync.Mutex
 var topUpBonusOptionMu sync.Mutex
 
@@ -39,6 +42,9 @@ func AllOption() ([]*Option, error) {
 func InitOptionMap() {
 	common.OptionMapRWMutex.Lock()
 	common.OptionMap = make(map[string]string)
+	common.OptionMap[gutsconsole.QQKey] = gutsconsole.DefaultQQ
+	common.OptionMap[gutsconsole.MonitorKey] = gutsconsole.DefaultMonitor
+	_ = gutsconsole.ApplyMonitor(gutsconsole.DefaultMonitor)
 
 	// 添加原有的系统配置
 	common.OptionMap["FileUploadPermission"] = strconv.Itoa(common.FileUploadPermission)
@@ -205,6 +211,8 @@ func InitOptionMap() {
 // LoadOptionsFromDatabase applies every stored option. A failed read keeps
 // the options in memory as they are.
 func LoadOptionsFromDatabase() error {
+	consoleFeaturesMu.Lock()
+	defer consoleFeaturesMu.Unlock()
 	queueOptionMu.Lock()
 	defer queueOptionMu.Unlock()
 	requestPolicyOptionMutex.Lock()
@@ -213,6 +221,8 @@ func LoadOptionsFromDatabase() error {
 	defer passkeyOptionMutex.Unlock()
 	topUpBonusOptionMu.Lock()
 	defer topUpBonusOptionMu.Unlock()
+	announcementOptionMu.Lock()
+	defer announcementOptionMu.Unlock()
 	options, err := AllOption()
 	if err != nil {
 		return err
@@ -223,8 +233,11 @@ func LoadOptionsFromDatabase() error {
 		}
 	}()
 	queueFound, bonusFound := false, false
+	monitorFound, qqFound := false, false
 	passkeyOptions := make(map[string]string)
 	for _, option := range options {
+		monitorFound = monitorFound || option.Key == gutsconsole.MonitorKey
+		qqFound = qqFound || option.Key == gutsconsole.QQKey
 		if option.Key == requestqueue.OptionKey {
 			queueFound = true
 		}
@@ -239,6 +252,19 @@ func LoadOptionsFromDatabase() error {
 		if err != nil {
 			common.SysLog(common.LogText("failed to update option map: %s", err.Error()))
 		}
+	}
+	if !monitorFound || !qqFound {
+		common.OptionMapRWMutex.Lock()
+		if !monitorFound {
+			_ = gutsconsole.ApplyMonitor(gutsconsole.DefaultMonitor)
+			if common.OptionMap != nil {
+				common.OptionMap[gutsconsole.MonitorKey] = gutsconsole.DefaultMonitor
+			}
+		}
+		if !qqFound && common.OptionMap != nil {
+			common.OptionMap[gutsconsole.QQKey] = gutsconsole.DefaultQQ
+		}
+		common.OptionMapRWMutex.Unlock()
 	}
 	if !queueFound {
 		requestqueue.Default.Configure(requestqueue.DefaultConfig())
@@ -268,6 +294,26 @@ func SyncOptions(frequency int) {
 }
 
 func validateOptionValue(key string, value string) error {
+	switch key {
+	case gutsconsole.QQKey:
+		_, err := gutsconsole.ParseQQ(value)
+		return err
+	case gutsconsole.MonitorKey:
+		_, err := gutsconsole.ParseMonitor(value)
+		return err
+	}
+	if isAnnouncementPublicationKey(key) || strings.EqualFold(strings.TrimSpace(key), gutsconsole.QQKey) || strings.EqualFold(strings.TrimSpace(key), gutsconsole.MonitorKey) {
+		return common.NewMessage("Invalid parameters")
+	}
+	switch key {
+	case announcementListOption:
+		return console_setting.ValidateConsoleSettings(value, "Announcements")
+	case announcementEnabledOption:
+		if _, err := strconv.ParseBool(value); err != nil {
+			return common.NewMessage("Invalid parameters")
+		}
+		return nil
+	}
 	if key == requestqueue.OptionKey {
 		_, err := requestqueue.ParseConfig(value)
 		return err
@@ -328,7 +374,8 @@ func validateOptionValue(key string, value string) error {
 }
 
 func UpdateOption(key string, value string) error {
-	if key == requestqueue.OptionKey || key == operation_setting.TopUpBonusOptionKey {
+	if isAnnouncementOption(key) || key == requestqueue.OptionKey || key == operation_setting.TopUpBonusOptionKey ||
+		key == gutsconsole.QQKey || key == gutsconsole.MonitorKey {
 		// Use the transactional path: never publish or report a failed write as saved.
 		return UpdateOptionsBulk(map[string]string{key: value})
 	}
@@ -351,6 +398,10 @@ func UpdateOption(key string, value string) error {
 	}
 	// https://gorm.io/docs/update.html#Save-All-Fields
 	DB.FirstOrCreate(&option, Option{Key: key})
+	// A database collation can match a different spelling of a protected key.
+	if option.Key != key && (isAnnouncementPublicationKey(option.Key) || isAnnouncementOption(option.Key) || option.Key == gutsconsole.MonitorKey || option.Key == gutsconsole.QQKey) {
+		return common.NewMessage("Invalid parameters")
+	}
 	option.Value = value
 	// Save is a combination function.
 	// If save value does not contain primary key, it will execute Create,
@@ -367,6 +418,15 @@ func UpdateOption(key string, value string) error {
 // is touched — safe for callers that must commit a set of related options
 // atomically (e.g. payment gateway binding).
 func UpdateOptionsBulk(values map[string]string) error {
+	_, hasGroupMonitor := values[gutsconsole.MonitorKey]
+	_, hasQQ := values[gutsconsole.QQKey]
+	if hasGroupMonitor || hasQQ {
+		if len(values) != 1 {
+			return common.NewMessage("Invalid parameters")
+		}
+		consoleFeaturesMu.Lock()
+		defer consoleFeaturesMu.Unlock()
+	}
 	if _, ok := values[requestqueue.OptionKey]; ok {
 		if len(values) != 1 {
 			return common.NewMessage("Invalid parameters")
@@ -390,10 +450,12 @@ func UpdateOptionsBulk(values map[string]string) error {
 			return err
 		}
 	}
+	announcementChange := false
 	for key, value := range values {
 		if err := validateOptionValue(key, value); err != nil {
 			return err
 		}
+		announcementChange = announcementChange || isAnnouncementOption(key)
 	}
 	var policySnapshot *RequestPolicySnapshot
 	for key := range values {
@@ -415,11 +477,23 @@ func UpdateOptionsBulk(values map[string]string) error {
 		}
 	}
 
+	if announcementChange {
+		announcementOptionMu.Lock()
+		defer announcementOptionMu.Unlock()
+	}
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		if announcementChange {
+			if err := saveAnnouncementPublications(tx, values); err != nil {
+				return err
+			}
+		}
 		for k, v := range values {
 			option := Option{Key: k}
 			if err := tx.FirstOrCreate(&option, Option{Key: k}).Error; err != nil {
 				return err
+			}
+			if option.Key != k && (isAnnouncementPublicationKey(option.Key) || isAnnouncementOption(option.Key) || option.Key == gutsconsole.MonitorKey || option.Key == gutsconsole.QQKey) {
+				return common.NewMessage("Invalid parameters")
 			}
 			option.Value = v
 			if err := tx.Save(&option).Error; err != nil {
@@ -444,7 +518,7 @@ func UpdateOptionsBulk(values map[string]string) error {
 }
 
 func updateOptionMap(key string, value string) (err error) {
-	if key == retiredThemeOptionKey || key == legacyAccessTokenRetireAtKey {
+	if key == retiredThemeOptionKey || key == legacyAccessTokenRetireAtKey || isAnnouncementPublicationKey(key) {
 		common.OptionMapRWMutex.Lock()
 		delete(common.OptionMap, key)
 		common.OptionMapRWMutex.Unlock()
@@ -452,6 +526,12 @@ func updateOptionMap(key string, value string) (err error) {
 	}
 	common.OptionMapRWMutex.Lock()
 	defer common.OptionMapRWMutex.Unlock()
+	if key == gutsconsole.MonitorKey {
+		if err := gutsconsole.ApplyMonitor(value); err != nil {
+			common.OptionMap[key] = `{"enabled":false,"groups":[]}`
+			return err
+		}
+	}
 	if key == requestqueue.OptionKey {
 		cfg, parseErr := requestqueue.ParseConfig(value)
 		if parseErr != nil {
