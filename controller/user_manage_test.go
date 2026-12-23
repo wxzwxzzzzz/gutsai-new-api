@@ -14,9 +14,11 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/oauth"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
@@ -79,6 +81,194 @@ func setupManageUserTestDB(t *testing.T) *gorm.DB {
 	require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
 	t.Logf("database: %s %s, separate log database: %v", dialect, version, logDB != db)
 	return db
+}
+
+func TestRegistrationIPPasswordAndManagedUsers(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	register, password, email := common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled
+	generate := constant.GenerateDefaultToken
+	common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = true, true, false
+	constant.GenerateDefaultToken = false
+	t.Cleanup(func() {
+		common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = register, password, email
+		constant.GenerateDefaultToken = generate
+	})
+	router := gin.New()
+	require.NoError(t, common.ConfigureTrustedProxies(router, []string{"127.0.0.1"}))
+	router.POST("/api/user/register", Register)
+	router.POST("/api/user/", middleware.AdminAuth(), CreateUser)
+	for _, tc := range []struct{ name, remote, forwarded, want string }{
+		{"direct", "192.0.2.8:9000", "203.0.113.9", "192.0.2.8"},
+		{"proxy", "127.0.0.1:9000", "203.0.113.9, 2001:0DB8:0000::0001", "2001:db8::1"},
+		{"mapped", "127.0.0.1:9000", "::ffff:192.0.2.7", "192.0.2.7"},
+		{"unknown", "invalid", "203.0.113.9", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"username":%q,"password":"test-pass-123","registration_ip":"203.0.113.11","RegistrationIP":"203.0.113.12"}`, tc.name)
+			req := httptest.NewRequest(http.MethodPost, "/api/user/register", strings.NewReader(body))
+			req.RemoteAddr = tc.remote
+			req.Header.Set("X-Forwarded-For", tc.forwarded)
+			req.Header.Set("X-Real-IP", "203.0.113.10")
+			res := httptest.NewRecorder()
+			router.ServeHTTP(res, req)
+			require.True(t, decodeAPIResponse(t, res).Success)
+			var user model.User
+			require.NoError(t, db.Where("username = ?", tc.name).First(&user).Error)
+			assert.Equal(t, tc.want, user.RegistrationIP)
+			update := model.User{Id: user.Id, DisplayName: "changed", RegistrationIP: "203.0.113.20"}
+			require.NoError(t, update.Update(false))
+			require.NoError(t, model.UpdateUserBindColumn(user.Id, "github_id", "bound-"+tc.name))
+			require.NoError(t, db.Model(&user).Updates(map[string]any{"registration_ip": "203.0.113.21"}).Error)
+			stored, err := model.GetUserById(user.Id, false)
+			require.NoError(t, err)
+			assert.Equal(t, "changed", stored.DisplayName)
+			assert.Equal(t, tc.want, stored.RegistrationIP)
+		})
+	}
+	admin := createQuotaTestOperator(t, db, common.RoleAdminUser)
+	_, jwt := createAccessTokenTestSession(t, admin.Id, "managed-signup")
+	res := accessTokenRequest(router, http.MethodPost, "/api/user/", jwt, "", `{"username":"managed","password":"test-pass-123","role":1,"registration_ip":"203.0.113.11"}`)
+	require.True(t, decodeAPIResponse(t, res).Success)
+	var managed model.User
+	require.NoError(t, db.Where("username = ?", "managed").First(&managed).Error)
+	assert.Empty(t, managed.RegistrationIP)
+}
+
+func TestRegistrationIPProviderSignupOnly(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.UserOAuthBinding{}))
+	register := common.RegisterEnabled
+	common.RegisterEnabled = true
+	t.Cleanup(func() { common.RegisterEnabled = register })
+	custom := oauth.NewGenericOAuthProvider(&model.CustomOAuthProvider{Id: 7, Name: "Fixture", Slug: "fixture"})
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/oauth/fixture", nil)
+	for _, provider := range []oauth.Provider{&oauth.GitHubProvider{}, custom} {
+		t.Run(provider.GetName(), func(t *testing.T) {
+			identity := &oauth.OAuthUser{ProviderUserID: "subject"}
+			c.Request.RemoteAddr = "[2001:0DB8::10]:3210"
+			created, _, err := findOrCreateOAuthUser(c, provider, identity, nil, "")
+			require.NoError(t, err)
+			c.Request.RemoteAddr = "192.0.2.42:3210"
+			existing, _, err := findOrCreateOAuthUser(c, provider, identity, nil, "")
+			require.NoError(t, err)
+			assert.Equal(t, created.Id, existing.Id)
+			var stored model.User
+			require.NoError(t, db.First(&stored, created.Id).Error)
+			assert.Equal(t, "2001:db8::10", stored.RegistrationIP)
+		})
+	}
+	// A failed custom binding rolls back the entire signup.
+	_, _, err := findOrCreateOAuthUser(c, custom, &oauth.OAuthUser{Username: "rollback"}, nil, "")
+	require.Error(t, err)
+	var count int64
+	require.NoError(t, db.Unscoped().Model(&model.User{}).Where("username = ?", "rollback").Count(&count).Error)
+	assert.Zero(t, count)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"data":"wechat-user"}`))
+	}))
+	t.Cleanup(upstream.Close)
+	enabled, address, token := common.WeChatAuthEnabled, common.WeChatServerAddress, common.WeChatServerToken
+	common.WeChatAuthEnabled, common.WeChatServerAddress, common.WeChatServerToken = true, upstream.URL, ""
+	t.Cleanup(func() {
+		common.WeChatAuthEnabled, common.WeChatServerAddress, common.WeChatServerToken = enabled, address, token
+	})
+	router := gin.New()
+	router.GET("/api/oauth/wechat", WeChatAuth)
+	for _, peer := range []string{"192.0.2.30:1000", "192.0.2.31:1000"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/oauth/wechat?code=fixture", nil)
+		req.RemoteAddr = peer
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, req)
+		require.True(t, decodeAPIResponse(t, res).Success)
+		assert.NotContains(t, res.Body.String(), "registration_ip")
+	}
+	var stored model.User
+	require.NoError(t, db.Where("wechat_id = ?", "wechat-user").First(&stored).Error)
+	assert.Equal(t, "192.0.2.30", stored.RegistrationIP)
+}
+
+func TestRegistrationIPOnlyRootSessionUserLists(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Option{}))
+	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(time.Now().Unix()))
+	const address = "2001:db8::23"
+	legacy := "legacy-list-fixture"
+	root := model.User{Username: "owner", AffCode: "owner", Role: common.RoleRootUser, AccessToken: &legacy}
+	admin := model.User{Username: "manager", AffCode: "manager", Role: common.RoleAdminUser}
+	member := model.User{Username: "member", AffCode: "member", Role: common.RoleCommonUser, RegistrationIP: address}
+	require.NoError(t, db.Create(&root).Error)
+	require.NoError(t, db.Create(&admin).Error)
+	require.NoError(t, db.Create(&member).Error)
+	identity, ownerSession := createAccessTokenTestSession(t, root.Id, "root-list")
+	_, adminSession := createAccessTokenTestSession(t, admin.Id, "admin-list")
+	_, memberSession := createAccessTokenTestSession(t, member.Id, "member-list")
+	pat, _ := createScopedAccessToken(t, root.Id, 0, "user:read")
+	expired, _ := createScopedAccessToken(t, root.Id, time.Now().Unix()-1, "user:read")
+	router := gin.New()
+	router.Use(middleware.RequestId(), middleware.AccessTokenAudit())
+	router.GET("/api/user/", middleware.AdminAuth(), GetAllUsers)
+	router.GET("/api/user/search", middleware.AdminAuth(), SearchUsers)
+	router.GET("/api/user/self", middleware.UserAuth(), GetSelf)
+	router.GET("/api/user/:id", middleware.AdminAuth(), GetUser)
+	for _, path := range []string{"/api/user/", "/api/user/search?keyword=member"} {
+		res := auditRequest(router, http.MethodGet, path, ownerSession)
+		require.Equal(t, http.StatusOK, res.Code)
+		assert.Equal(t, "private, no-store", res.Header().Get("Cache-Control"))
+		var page struct {
+			Items []map[string]any `json:"items"`
+		}
+		require.NoError(t, common.Unmarshal(decodeAPIResponse(t, res).Data, &page))
+		require.NotEmpty(t, page.Items)
+		assert.Equal(t, member.Username, page.Items[0]["username"])
+		assert.Equal(t, address, page.Items[0]["registration_ip"])
+		if path == "/api/user/" {
+			require.Len(t, page.Items, 3)
+			assert.Equal(t, "", page.Items[1]["registration_ip"])
+		} else {
+			assert.Len(t, page.Items, 1)
+		}
+		for _, tc := range []struct {
+			credential string
+			status     int
+		}{
+			{adminSession, http.StatusOK}, {pat, http.StatusOK}, {legacy, http.StatusOK},
+			{memberSession, http.StatusForbidden}, {expired, http.StatusUnauthorized}, {"", http.StatusUnauthorized},
+		} {
+			res := auditRequest(router, http.MethodGet, path, tc.credential)
+			assert.Equal(t, tc.status, res.Code)
+			assert.NotContains(t, res.Body.String(), "registration_ip")
+			assert.NotContains(t, res.Body.String(), address)
+			if tc.status == http.StatusOK {
+				assert.Equal(t, "private, no-store", res.Header().Get("Cache-Control"))
+				assert.Contains(t, res.Body.String(), member.Username)
+			}
+		}
+	}
+	for path, credential := range map[string]string{
+		"/api/user/" + strconv.Itoa(member.Id): ownerSession, "/api/user/self": memberSession,
+	} {
+		res := auditRequest(router, http.MethodGet, path, credential)
+		require.True(t, decodeAPIResponse(t, res).Success)
+		assert.NotContains(t, res.Body.String(), "registration_ip")
+		assert.NotContains(t, res.Body.String(), address)
+	}
+	revoked, err := model.RevokeUserSession(root.Id, identity.SessionID, "test")
+	require.NoError(t, err)
+	require.True(t, revoked)
+	res := auditRequest(router, http.MethodGet, "/api/user/", ownerSession)
+	assert.Equal(t, http.StatusUnauthorized, res.Code)
+	assert.NotContains(t, res.Body.String(), address)
+	var audits []model.AuditLog
+	require.NoError(t, model.LOG_DB.Find(&audits).Error)
+	require.NotEmpty(t, audits)
+	for _, value := range []any{member, member.ToBaseUser(), audits} {
+		data, err := common.Marshal(value)
+		require.NoError(t, err)
+		assert.NotContains(t, string(data), "registration_ip")
+		assert.NotContains(t, string(data), address)
+	}
 }
 
 func performManageUserRequest(t *testing.T, body string) *httptest.ResponseRecorder {

@@ -5501,6 +5501,7 @@
     "Registered a passkey": "Đã đăng ký một passkey",
     "Registration Enabled": "Đăng ký đã bật",
     "Registration flow expired. Please try again.": "Quy trình đăng ký đã hết hạn. Vui lòng thử lại.",
+    "Registration IP": "IP đăng ký",
     "Registry (optional)": "Registry (tùy chọn)",
     "Registry secret": "Bí mật Registry",
     "Registry username": "Tên người dùng Registry",

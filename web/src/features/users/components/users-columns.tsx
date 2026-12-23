@@ -47,7 +47,10 @@ import type { User } from '../types'
 import { DataTableRowActions } from './data-table-row-actions'
 import { UserQuotaCell } from './user-quota-cell'
 
-export function useUsersColumns(): ColumnDef<User>[] {
+export function useUsersColumns(
+  showRegistrationIP = false,
+  registrationIPs?: ReadonlyMap<number, string>
+): ColumnDef<User>[] {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const currencyConfig = useSystemConfigStore((state) => state.config.currency)
@@ -164,6 +167,29 @@ export function useUsersColumns(): ColumnDef<User>[] {
         size: 228,
         meta: { mobileOrder: 5 },
       },
+      ...(showRegistrationIP
+        ? [
+            {
+              id: 'registration_ip',
+              header: t('Registration IP'),
+              cell: ({ row }) => {
+                const ip = registrationIPs?.get(row.original.id)
+                if (!ip) return <span className='text-muted-foreground'>—</span>
+                return (
+                  <span
+                    className='block font-mono wrap-anywhere whitespace-normal print:hidden'
+                    dir='ltr'
+                  >
+                    {ip}
+                  </span>
+                )
+              },
+              enableSorting: false,
+              size: 215,
+              meta: { mobileOrder: 6 },
+            } satisfies ColumnDef<User>,
+          ]
+        : []),
       {
         accessorKey: 'status',
         header: t('Status'),
@@ -333,6 +359,6 @@ export function useUsersColumns(): ColumnDef<User>[] {
     ],
     // formatQuota reads the currency configuration from the store.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [t, locale, quotaUnit, currencyConfig]
+    [t, locale, quotaUnit, currencyConfig, showRegistrationIP, registrationIPs]
   )
 }

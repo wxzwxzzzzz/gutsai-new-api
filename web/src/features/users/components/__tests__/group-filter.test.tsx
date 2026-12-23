@@ -125,23 +125,36 @@ function getGroupFilterTrigger() {
 it('searches only the selected user group and lists all users again after the filter is cleared', async () => {
   const user = userEvent.setup()
   const { get, router } = await renderUsers()
-  expect(get).toHaveBeenCalledWith('/api/user/', {
-    params: { p: 1, page_size: 20 },
-  })
+  expect(get).toHaveBeenCalledWith(
+    '/api/user/',
+    expect.objectContaining({
+      params: { p: 1, page_size: 20 },
+      signal: expect.any(AbortSignal),
+      disableDuplicate: true,
+    })
+  )
 
   await user.click(getGroupFilterTrigger())
   await user.click(await screen.findByRole('option', { name: /^premium/ }))
 
-  await waitFor(() => expect(get).toHaveBeenLastCalledWith(premiumSearchUrl))
+  await waitFor(() =>
+    expect(get).toHaveBeenLastCalledWith(
+      premiumSearchUrl,
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    )
+  )
   expect(router.state.location.search).toMatchObject({ group: ['premium'] })
   expect(getGroupFilterTrigger()).toHaveTextContent('premium')
 
   await user.click(screen.getByRole('option', { name: 'Clear filters' }))
 
   await waitFor(() =>
-    expect(get).toHaveBeenLastCalledWith('/api/user/', {
-      params: { p: 1, page_size: 20 },
-    })
+    expect(get).toHaveBeenLastCalledWith(
+      '/api/user/',
+      expect.objectContaining({
+        params: { p: 1, page_size: 20 },
+      })
+    )
   )
   expect(router.state.location.search).not.toHaveProperty('group')
 })
@@ -162,7 +175,8 @@ it('shows and searches a user group named like a translated unit key verbatim', 
 
   await waitFor(() =>
     expect(get).toHaveBeenLastCalledWith(
-      '/api/user/search?keyword=&group=image&p=1&page_size=20'
+      '/api/user/search?keyword=&group=image&p=1&page_size=20',
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
     )
   )
   expect(getGroupFilterTrigger()).toHaveTextContent('image')
@@ -172,7 +186,10 @@ it('shows and searches a user group named like a translated unit key verbatim', 
 it('restores the user group filter from the page URL on load', async () => {
   const { get } = await renderUsers('/users/?group=%5B%22premium%22%5D')
 
-  expect(get).toHaveBeenCalledWith(premiumSearchUrl)
+  expect(get).toHaveBeenCalledWith(
+    premiumSearchUrl,
+    expect.objectContaining({ signal: expect.any(AbortSignal) })
+  )
   expect(get).not.toHaveBeenCalledWith('/api/user/', expect.anything())
   expect(getGroupFilterTrigger()).toHaveTextContent('premium')
 })

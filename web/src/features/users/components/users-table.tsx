@@ -16,10 +16,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
 import type { OnChangeFn, SortingState } from '@tanstack/react-table'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import {
@@ -30,10 +30,12 @@ import {
 } from '@/components/data-table'
 import { useMediaQuery } from '@/hooks'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
+import { ROLE } from '@/lib/roles'
 import {
   createServerError,
   requireServerSuccess,
 } from '@/lib/server-error-message'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { getGroups, getUsers, searchUsers } from '../api'
 import {
@@ -62,9 +64,61 @@ function isDisabledUserRow(user: User) {
   return isUserDeleted(user) || user.status === USER_STATUS.DISABLED
 }
 
+type AuthState = ReturnType<typeof useAuthStore.getState>
+
+function canViewRegistrationIP({ auth }: AuthState): boolean {
+  return (
+    auth.user?.role === ROLE.SUPER_ADMIN &&
+    Boolean(auth.session?.current && auth.session.sid && auth.accessToken)
+  )
+}
+
+function getUsersViewerScope(state: AuthState): string {
+  const { auth } = state
+  return JSON.stringify([
+    auth.user?.id,
+    auth.session?.sid,
+    auth.user?.role,
+    canViewRegistrationIP(state),
+  ])
+}
+
 export function UsersTable() {
+  const viewerScope = useAuthStore(getUsersViewerScope)
+  const canListUsers = useAuthStore(
+    (state) => (state.auth.user?.role ?? ROLE.GUEST) >= ROLE.ADMIN
+  )
+  const showRegistrationIP = useAuthStore(canViewRegistrationIP)
+  const queryClient = useQueryClient()
+
+  useEffect(
+    () =>
+      useAuthStore.subscribe((state, previous) => {
+        if (!canViewRegistrationIP(previous)) return
+        const previousScope = getUsersViewerScope(previous)
+        if (previousScope !== getUsersViewerScope(state)) {
+          queryClient.removeQueries({ queryKey: ['users', previousScope] })
+        }
+      }),
+    [queryClient]
+  )
+
+  if (!canListUsers) return null
+  // Keep placeholder rows, selection and other table state inside one login.
+  return (
+    <UsersTableContent
+      key={viewerScope}
+      viewerScope={viewerScope}
+      showRegistrationIP={showRegistrationIP}
+    />
+  )
+}
+
+function UsersTableContent(props: {
+  viewerScope: string
+  showRegistrationIP: boolean
+}) {
   const { t } = useTranslation()
-  const columns = useUsersColumns()
   const { refreshTrigger } = useUsers()
   const isMobile = useMediaQuery('(max-width: 640px)')
   const [sorting, setSorting] = useState<SortingState>([])
@@ -130,9 +184,10 @@ export function UsersTable() {
   }
 
   // Fetch data with React Query
-  const { data, isLoading, isFetching } = useQuery({
+  const { data, isLoading, isFetching, isError } = useQuery({
     queryKey: [
       'users',
+      props.viewerScope,
       pagination.pageIndex + 1,
       pagination.pageSize,
       globalFilter,
@@ -142,7 +197,7 @@ export function UsersTable() {
       sortParams,
       refreshTrigger,
     ],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const hasFilter = globalFilter?.trim()
       const hasColumnFilter =
         statusFilter.length > 0 ||
@@ -156,15 +211,19 @@ export function UsersTable() {
 
       const result =
         hasFilter || hasColumnFilter
-          ? await searchUsers({
-              ...params,
-              keyword: globalFilter,
-              status: statusFilter[0] ?? '',
-              role: roleFilter[0] ?? '',
-              group: groupFilter[0] ?? '',
-            })
-          : await getUsers(params)
+          ? await searchUsers(
+              {
+                ...params,
+                keyword: globalFilter,
+                status: statusFilter[0] ?? '',
+                role: roleFilter[0] ?? '',
+                group: groupFilter[0] ?? '',
+              },
+              signal
+            )
+          : await getUsers(params, signal)
 
+      signal.throwIfAborted()
       if (!result.success) {
         throw createServerError(
           result,
@@ -172,14 +231,34 @@ export function UsersTable() {
         )
       }
 
-      return {
-        items: result.data?.items || [],
-        total: result.data?.total || 0,
-      }
+      // Keep the sensitive field out of the normal rows passed to dialogs.
+      // Even if a non-root response misincludes the field, never cache it.
+      const canRetainRegistrationIP =
+        props.showRegistrationIP &&
+        props.viewerScope === getUsersViewerScope(useAuthStore.getState())
+      const registrationIPs = canRetainRegistrationIP
+        ? new Map<number, string>()
+        : undefined
+      const items = (result.data?.items ?? []).map(
+        ({ registration_ip, ...user }) => {
+          if (registrationIPs && typeof registration_ip === 'string') {
+            const ip = registration_ip.trim()
+            if (ip) registrationIPs.set(user.id, ip)
+          }
+          return user
+        }
+      )
+      return { items, total: result.data?.total ?? 0, registrationIPs }
     },
-    placeholderData: (previousData) => previousData,
+    placeholderData: (previousData) =>
+      previousData && { ...previousData, registrationIPs: undefined },
+    ...(props.showRegistrationIP ? { gcTime: 0 } : {}),
   })
 
+  const columns = useUsersColumns(
+    props.showRegistrationIP,
+    isError ? undefined : data?.registrationIPs
+  )
   const users = data?.items || []
 
   const { table } = useDataTable({

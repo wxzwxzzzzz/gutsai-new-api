@@ -110,6 +110,7 @@ type User struct {
 	Remark                  string                     `json:"remark,omitempty" gorm:"type:varchar(255)" validate:"max=255"`
 	StripeCustomer          string                     `json:"stripe_customer" gorm:"type:varchar(64);column:stripe_customer;index"`
 	CreatedAt               int64                      `json:"created_at" gorm:"autoCreateTime;column:created_at"`
+	RegistrationIP          string                     `json:"-" gorm:"column:registration_ip;type:varchar(45);<-:create"`
 	LastLoginAt             int64                      `json:"last_login_at" gorm:"default:0;column:last_login_at"`
 	AuthVersion             int64                      `json:"-" gorm:"type:bigint;not null;default:1;column:auth_version"`
 	AdminPermissions        map[string]map[string]bool `json:"admin_permissions,omitempty" gorm:"-:all"`

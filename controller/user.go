@@ -238,6 +238,18 @@ func passwordRegistrationPolicy() (requireEmail bool, err error) {
 	return common.EmailVerificationEnabled, nil
 }
 
+// Resolve the signup address only through Gin's configured trusted proxy chain.
+func registrationIP(c *gin.Context) string {
+	if c == nil || c.Request == nil {
+		return ""
+	}
+	ip := common.ParseIP(c.ClientIP())
+	if ip == nil {
+		return ""
+	}
+	return ip.String()
+}
+
 func Register(c *gin.Context) {
 	requireEmail, err := passwordRegistrationPolicy()
 	if err != nil {
@@ -297,12 +309,13 @@ func Register(c *gin.Context) {
 	affCode := user.AffCode // this code is the inviter's code, not the user's own code
 	inviterId, _ := model.GetUserIdByAffCode(affCode)
 	cleanUser := model.User{
-		Username:    user.Username,
-		Password:    user.Password,
-		Email:       verifiedEmail,
-		DisplayName: user.Username,
-		InviterId:   inviterId,
-		Role:        common.RoleCommonUser, // 明确设置角色为普通用户
+		Username:       user.Username,
+		Password:       user.Password,
+		Email:          verifiedEmail,
+		DisplayName:    user.Username,
+		RegistrationIP: registrationIP(c),
+		InviterId:      inviterId,
+		Role:           common.RoleCommonUser, // 明确设置角色为普通用户
 	}
 	if err := cleanUser.Insert(inviterId); err != nil {
 		if errors.Is(err, model.ErrEmailAlreadyTaken) {
@@ -356,7 +369,27 @@ func Register(c *gin.Context) {
 	return
 }
 
+// AdminAuth validates the session and role. A PAT can also have user:read,
+// but must only receive the standard user projection.
+func userListItems(c *gin.Context, users []*model.User) any {
+	identity, ok := middleware.GetSessionAuthIdentity(c)
+	if !ok || identity.UserID != c.GetInt("id") || c.GetInt("role") != common.RoleRootUser ||
+		c.GetBool("use_access_token") || strings.HasPrefix(identity.SessionID, model.AccessTokenSessionPrefix) {
+		return users
+	}
+	type rootUserListItem struct {
+		*model.User
+		RegistrationIP string `json:"registration_ip"`
+	}
+	items := make([]rootUserListItem, len(users))
+	for i, user := range users {
+		items[i] = rootUserListItem{User: user, RegistrationIP: user.RegistrationIP}
+	}
+	return items
+}
+
 func GetAllUsers(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	pageInfo := common.GetPageQuery(c)
 	sortOptions := model.NewUserSortOptions(c.Query("sort_by"), c.Query("sort_order"))
 	users, total, err := model.GetAllUsers(pageInfo, sortOptions)
@@ -366,13 +399,14 @@ func GetAllUsers(c *gin.Context) {
 	}
 
 	pageInfo.SetTotal(int(total))
-	pageInfo.SetItems(users)
+	pageInfo.SetItems(userListItems(c, users))
 
 	common.ApiSuccess(c, pageInfo)
 	return
 }
 
 func SearchUsers(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	keyword := c.Query("keyword")
 	group := c.Query("group")
 	var role *int
@@ -396,7 +430,7 @@ func SearchUsers(c *gin.Context) {
 	}
 
 	pageInfo.SetTotal(int(total))
-	pageInfo.SetItems(users)
+	pageInfo.SetItems(userListItems(c, users))
 	common.ApiSuccess(c, pageInfo)
 	return
 }

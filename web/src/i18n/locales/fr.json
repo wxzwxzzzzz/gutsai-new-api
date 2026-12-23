@@ -5501,6 +5501,7 @@
     "Registered a passkey": "Passkey enregistré",
     "Registration Enabled": "Inscription activée",
     "Registration flow expired. Please try again.": "Le processus d’inscription a expiré. Veuillez réessayer.",
+    "Registration IP": "IP d’inscription",
     "Registry (optional)": "Registre (optionnel)",
     "Registry secret": "Secret du registre",
     "Registry username": "Nom d'utilisateur du registre",
