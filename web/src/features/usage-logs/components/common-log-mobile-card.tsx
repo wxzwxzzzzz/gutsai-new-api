@@ -438,7 +438,7 @@ export function CommonLogMobileCard<TData>(props: {
                 )}
               </div>
             )}
-            {selectedField === 'user' &&
+            {(selectedField === 'user' || selectedField === 'username') &&
               log.user_id > 0 &&
               !log.user_deleted && (
                 <Button

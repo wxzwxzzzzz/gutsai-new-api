@@ -18,8 +18,8 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
+  createTable,
   getCoreRowModel,
-  useReactTable,
   type VisibilityState,
 } from '@tanstack/react-table'
 import { act, render, screen, within, waitFor } from '@testing-library/react'
@@ -71,12 +71,18 @@ function Fixture(props: {
     props.enhanced
   )
   const context = useUsageLogsContext()
-  const table = useReactTable({
+  const table = createTable({
     data: props.logs ?? [log],
     columns,
     getCoreRowModel: getCoreRowModel(),
-    state: { columnVisibility: props.visibility ?? {} },
+    state: {},
+    onStateChange: () => {},
+    renderFallbackValue: null,
   })
+  table.setOptions((options) => ({
+    ...options,
+    state: { ...table.initialState, columnVisibility: props.visibility ?? {} },
+  }))
   return (
     <>
       <button type='button' onClick={() => context.setSensitiveVisible(false)}>
@@ -388,6 +394,31 @@ it('enhanced mobile keeps the group independent of the key, and opens the full r
   expect(within(dialog).getByText(longName)).toBeVisible()
   await user.keyboard('{Escape}')
   await waitFor(() => expect(button).toHaveFocus())
+})
+
+it('offers user information and copy when an administrator taps the enhanced username', async () => {
+  const user = userEvent.setup()
+  renderLogs({ enhanced: true })
+  await user.click(
+    screen.getByRole('button', { name: `Username: ${log.username}` })
+  )
+  const details = await screen.findByRole('dialog', { name: 'Username' })
+  expect(
+    within(details).getByRole('button', { name: 'User Information' })
+  ).toBeVisible()
+  expect(
+    within(details).getByRole('button', { name: 'Copy to clipboard' })
+  ).toBeVisible()
+})
+
+it('does not offer user details for a deleted account in the enhanced username view', async () => {
+  const user = userEvent.setup()
+  renderLogs({ enhanced: true, logs: [{ ...log, user_deleted: true }] })
+  await user.click(screen.getByRole('button', { name: /^Username:/ }))
+  const details = await screen.findByRole('dialog', { name: 'Username' })
+  expect(
+    within(details).queryByRole('button', { name: 'User Information' })
+  ).not.toBeInTheDocument()
 })
 
 it('enhanced mobile masks admin identities, IP and group details without masking the recorded billing unit', async () => {
