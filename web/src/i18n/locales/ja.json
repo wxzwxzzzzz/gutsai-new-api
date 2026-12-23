@@ -7515,6 +7515,7 @@
     "User demoted to regular user successfully": "ユーザーを通常ユーザーに降格しました",
     "User disabled successfully": "ユーザーを無効化しました",
     "User does not exist": "ユーザーが存在しません",
+    "User email address": "メールアドレス",
     "User enabled successfully": "ユーザーを有効化しました",
     "User Exclusive Ratio": "専用倍率",
     "User group": "ユーザーグループ",

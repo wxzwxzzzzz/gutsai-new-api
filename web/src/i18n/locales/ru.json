@@ -7515,6 +7515,7 @@
     "User demoted to regular user successfully": "Пользователь успешно понижен до обычного пользователя",
     "User disabled successfully": "Пользователь успешно отключен",
     "User does not exist": "Пользователь не существует",
+    "User email address": "Адрес эл. почты",
     "User enabled successfully": "Пользователь успешно включен",
     "User Exclusive Ratio": "Эксклюзивный коэффициент",
     "User group": "Группа пользователя",

@@ -24,11 +24,7 @@ import {
   createRouter,
   RouterProvider,
 } from '@tanstack/react-router'
-import {
-  flexRender,
-  getCoreRowModel,
-  useReactTable,
-} from '@tanstack/react-table'
+import { flexRender } from '@tanstack/react-table'
 import {
   act,
   cleanup,
@@ -42,6 +38,7 @@ import { createInstance } from 'i18next'
 import { I18nextProvider } from 'react-i18next'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
+import { useDataTable } from '@/components/data-table'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import zh from '@/i18n/locales/zh.json'
 import { api } from '@/lib/api'
@@ -71,7 +68,7 @@ function QuotaTable(props: { remaining: number; used: number }) {
       column.id ?? ('accessorKey' in column ? String(column.accessorKey) : '')
     )
   )
-  const table = useReactTable({
+  const { table } = useDataTable({
     columns,
     data: [
       {
@@ -86,7 +83,7 @@ function QuotaTable(props: { remaining: number; used: number }) {
         group: 'default',
       } as User,
     ],
-    getCoreRowModel: getCoreRowModel(),
+    withPaginationRowModel: false,
   })
   return (
     <table>
@@ -254,7 +251,9 @@ function UsersPage() {
   )
 }
 
-async function renderUsersList(emptyInvitation = false) {
+const longEmail = 'sample-account+long-address-for-table-layout@example.test'
+
+async function renderUsersList(emptyInvitation = false, email = longEmail) {
   useAuthStore.getState().auth.setUser({ id: 1, username: 'admin', role: 100 })
   const usersResponse = {
     data: {
@@ -265,6 +264,7 @@ async function renderUsersList(emptyInvitation = false) {
             id: 2,
             username: 'long-user-name-for-table-layout',
             display_name: 'A display name',
+            email,
             role: 1,
             status: 1,
             quota: 1900,
@@ -316,6 +316,42 @@ async function renderUsersList(emptyInvitation = false) {
   return get
 }
 
+it('shows the email immediately after the username and lets the admin hide it independently', async () => {
+  const user = userEvent.setup()
+  await renderUsersList()
+  const headers = screen.getAllByRole('columnheader')
+  const username = screen.getByRole('columnheader', { name: 'Username' })
+  const email = screen.getByRole('columnheader', { name: 'User email address' })
+  expect(headers.indexOf(email)).toBe(headers.indexOf(username) + 1)
+  expect(within(email).queryByRole('button')).not.toBeInTheDocument()
+  const row = screen.getByRole('row', {
+    name: /long-user-name-for-table-layout/,
+  })
+  const cells = within(row).getAllByRole('cell')
+  expect(cells[headers.indexOf(email)]).toHaveTextContent(longEmail)
+  expect(cells[headers.indexOf(username)]).toHaveTextContent('A display name')
+  await user.click(screen.getByRole('button', { name: 'View' }))
+  const option = screen.getByRole('menuitemcheckbox', {
+    name: 'User email address',
+  })
+  expect(option).toHaveAttribute('aria-checked', 'true')
+  await user.click(option)
+  expect(screen.queryByText(longEmail)).not.toBeInTheDocument()
+  expect(screen.getByText('long-user-name-for-table-layout')).toBeVisible()
+})
+
+it('shows a placeholder in the email cell for a blank address', async () => {
+  await renderUsersList(false, '   ')
+  const headers = screen.getAllByRole('columnheader')
+  const email = screen.getByRole('columnheader', { name: 'User email address' })
+  const row = screen.getByRole('row', {
+    name: /long-user-name-for-table-layout/,
+  })
+  expect(
+    within(row).getAllByRole('cell')[headers.indexOf(email)]
+  ).toHaveTextContent(/^—$/)
+})
+
 it('sends balance sorting to the server and keeps invitation details on two lines', async () => {
   const get = await renderUsersList()
   expect(
@@ -337,7 +373,7 @@ it('sends balance sorting to the server and keeps invitation details on two line
   expect(screen.getByText(/Invited 2 users · Earnings:/)).toBeInTheDocument()
 })
 
-it('shows balance above usage on mobile cards in Chinese', async () => {
+it('shows the email and balance above usage on mobile cards in Chinese', async () => {
   const originalMatchMedia = window.matchMedia
   vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
     ...originalMatchMedia(query),
@@ -347,6 +383,8 @@ it('shows balance above usage on mobile cards in Chinese', async () => {
   await i18n.changeLanguage('zh')
   try {
     await renderUsersList()
+    expect(screen.getByText('邮箱地址')).toBeVisible()
+    expect(screen.getByText(longEmail)).toBeVisible()
     expect(screen.getByText('可用余额 ($)')).toBeInTheDocument()
     expect(screen.getByText('已用')).toBeInTheDocument()
     expect(screen.getByText('0.0038')).toBeInTheDocument()

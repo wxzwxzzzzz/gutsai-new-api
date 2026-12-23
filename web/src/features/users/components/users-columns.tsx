@@ -21,7 +21,7 @@ import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ActivityTimeCell } from '@/components/activity-time-cell'
-import { BadgeCell } from '@/components/data-table'
+import { BadgeCell, TruncatedCell } from '@/components/data-table'
 import { GroupBadge } from '@/components/group-badge'
 import { LongText } from '@/components/long-text'
 import { StatusBadge } from '@/components/status-badge'
@@ -141,6 +141,28 @@ export function useUsersColumns(): ColumnDef<User>[] {
         enableHiding: false,
         size: 220,
         meta: { mobileTitle: true },
+      },
+      {
+        accessorKey: 'email',
+        header: t('User email address'),
+        cell: ({ row }) => {
+          const email = row.original.email?.trim()
+          if (!email) {
+            return <span className='text-muted-foreground'>—</span>
+          }
+          return (
+            <TruncatedCell
+              className='min-[641px]:max-w-52'
+              contentClassName='max-[641px]:wrap-anywhere max-[641px]:whitespace-normal'
+              tabIndex={0}
+            >
+              {email}
+            </TruncatedCell>
+          )
+        },
+        enableSorting: false,
+        size: 228,
+        meta: { mobileOrder: 5 },
       },
       {
         accessorKey: 'status',
