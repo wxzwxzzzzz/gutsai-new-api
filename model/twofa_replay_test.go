@@ -43,11 +43,28 @@ func TestValidateTOTPAndUpdateUsageRejectsReplay(t *testing.T) {
 	ok, err = fresh.validateTOTPAndUpdateUsageAt(code, now)
 	require.NoError(t, err)
 	assert.False(t, ok, "a TOTP code already accepted in the same time step must not be accepted again")
-	assert.Equal(t, 1, fresh.FailedAttempts)
+	assert.Zero(t, fresh.FailedAttempts, "a valid duplicate is not a bad guess")
 
 	reloaded, err := GetTwoFAByUserId(twoFA.UserId)
 	require.NoError(t, err)
 	assert.Equal(t, twoFA.LastUsedStep, reloaded.LastUsedStep)
+	assert.Zero(t, reloaded.FailedAttempts)
+
+	next := now.Add(30 * time.Second)
+	nextCode, err := totp.GenerateCode(secret, next)
+	require.NoError(t, err)
+	ok, err = reloaded.validateTOTPAndUpdateUsageAt(nextCode, now)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Equal(t, 1, reloaded.FailedAttempts)
+	ok, err = reloaded.validateTOTPAndUpdateUsageAt(nextCode, next)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Zero(t, reloaded.FailedAttempts)
+	ok, err = reloaded.validateTOTPAndUpdateUsageAt(code, next)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Equal(t, 1, reloaded.FailedAttempts)
 }
 
 func TestTOTPConcurrentVerification(t *testing.T) {
@@ -73,7 +90,7 @@ func TestTOTPConcurrentVerification(t *testing.T) {
 	stored, err := GetTwoFAByUserId(factor.UserId)
 	require.NoError(t, err)
 	require.NotNil(t, stored)
-	assert.Equal(t, 1, stored.FailedAttempts)
+	assert.Zero(t, stored.FailedAttempts, "a concurrent duplicate must not lock out the user")
 }
 
 func TestTOTPRequiresCurrentStep(t *testing.T) {

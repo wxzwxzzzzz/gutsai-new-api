@@ -21,12 +21,34 @@ import { describe, expect, test } from 'vitest'
 import {
   ADVANCED_CUSTOM_CONVERTER_OPTIONS,
   ADVANCED_CUSTOM_INCOMING_PATH_OPTIONS,
+  CHANNEL_TYPE_ADVANCED_CUSTOM,
   getAdvancedCustomConverterDefaults,
   getAdvancedCustomConverterOptions,
   getAdvancedCustomIncomingPathLabel,
   getAdvancedCustomIncomingPathOptions,
   isAdvancedCustomIncomingPathAllowed,
 } from '../advanced-custom'
+import {
+  CHANNEL_FORM_DEFAULT_VALUES,
+  channelFormSchema,
+  channelRoutingFormSchema,
+} from '../channel-form'
+
+test('routing edits still require models when private routes are hidden', () => {
+  const routing = {
+    ...CHANNEL_FORM_DEFAULT_VALUES,
+    type: CHANNEL_TYPE_ADVANCED_CUSTOM,
+    name: 'Gateway',
+    models: 'model-a',
+    group: ['default'],
+    priority: 8,
+  }
+  expect(channelFormSchema.safeParse(routing).success).toBe(false)
+  expect(channelRoutingFormSchema.parse(routing).priority).toBe(8)
+  expect(
+    channelRoutingFormSchema.safeParse({ ...routing, models: '' }).success
+  ).toBe(false)
+})
 
 describe('advanced custom incoming path options', () => {
   test('the web search and web fetch paths are selectable with native forwarding', () => {
@@ -119,9 +141,9 @@ describe('advanced custom Responses to Anthropic Messages converter', () => {
         (option) => option.value
       )
     ).toContain(converter)
-    expect(isAdvancedCustomIncomingPathAllowed('/v1/responses', converter)).toBe(
-      true
-    )
+    expect(
+      isAdvancedCustomIncomingPathAllowed('/v1/responses', converter)
+    ).toBe(true)
     for (const path of ['/v1/messages', '/v1/chat/completions']) {
       expect(isAdvancedCustomIncomingPathAllowed(path, converter)).toBe(false)
     }

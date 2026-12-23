@@ -84,6 +84,7 @@ func TestChannelReadHidesSensitiveFieldsFromReadersWithoutSensitiveWrite(t *test
 			assert.Contains(t, adminRaw, "review-vendor")
 			assert.Contains(t, adminRaw, `pass_through_body_enabled\":true`)
 			assert.Contains(t, adminRaw, `has_param_override\":true`)
+			assert.Contains(t, adminRaw, `"has_param_override":true`)
 			assert.Contains(t, adminRaw, "new-model")
 			assert.Contains(t, adminRaw, "old-model")
 
@@ -218,5 +219,6 @@ func TestManageMultiKeysDoesNotReturnShortKeyPreview(t *testing.T) {
 	assert.NotContains(t, raw, "多字节验")
 	assert.Contains(t, raw, `"key_preview":"********"`)
 	assert.NotContains(t, raw, "this-is-a-longer-key-value")
-	assert.Contains(t, raw, "this-is-a-...")
+	assert.NotContains(t, raw, "this-is-a-")
+	assert.Contains(t, raw, `"key_preview":"this****"`)
 }

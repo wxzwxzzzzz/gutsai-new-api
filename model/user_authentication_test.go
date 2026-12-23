@@ -294,13 +294,31 @@ func TestSecurityFactorMutationsAdvanceUserAuthVersion(t *testing.T) {
 	now := time.Unix(1800000000, 0)
 	code, err := totp.GenerateCode("JBSWY3DPEHPK3PXP", now)
 	require.NoError(t, err)
-	require.NoError(t, enableTwoFAEnrollment(identity, token, code, func() time.Time { return now }))
+	pending, err := GetTwoFAByUserId(user.Id)
+	require.NoError(t, err)
+	require.NotNil(t, pending)
+	accepted, err := pending.validateTOTPAndUpdateUsageAt(code, now)
+	require.ErrorIs(t, err, ErrTwoFANotEnabled)
+	require.False(t, accepted)
+
+	clock := func() time.Time { return now }
+	for _, state := range []map[string]any{
+		{"locked_until": now.Add(time.Minute)},
+		{"locked_until": nil, "last_used_step": now.Unix() / 30},
+	} {
+		require.NoError(t, DB.Model(pending).Updates(state).Error)
+		require.ErrorIs(t, enableTwoFAEnrollment(identity, token, code, clock), ErrTwoFACodeInvalid)
+		assertUserAuthVersion(t, user.Id, 1)
+	}
+	require.NoError(t, DB.Model(pending).Update("last_used_step", 0).Error)
+	require.NoError(t, enableTwoFAEnrollment(identity, token, code, clock))
 	enabled, err := GetTwoFAByUserId(user.Id)
 	require.NoError(t, err)
 	require.NotNil(t, enabled)
 	ok, err := enabled.validateTOTPAndUpdateUsageAt(code, now)
 	require.NoError(t, err)
 	assert.False(t, ok, "setup must consume the code before the first login")
+	assert.Zero(t, enabled.FailedAttempts)
 	assertUserAuthVersion(t, user.Id, 2)
 	assert.ErrorIs(t, EnableTwoFAEnrollment(identity, token, code), ErrTwoFASetupInvalid)
 	assertUserAuthVersion(t, user.Id, 2)
@@ -314,6 +332,31 @@ func TestSecurityFactorMutationsAdvanceUserAuthVersion(t *testing.T) {
 	assertUserAuthVersion(t, user.Id, 5)
 	require.NoError(t, DeletePasskeyByUserIDWithAuthVersion(user.Id))
 	assertUserAuthVersion(t, user.Id, 6)
+}
+
+func TestAuthenticatorRejectsStaleFactor(t *testing.T) {
+	truncateTables(t)
+	secret, err := common.GenerateTOTPSecret("test-factor")
+	require.NoError(t, err)
+	factor := TwoFA{UserId: 551, IsEnabled: true, Secret: secret.Secret()}
+	require.NoError(t, DB.Create(&factor).Error)
+	now := time.Unix(1800000000, 0)
+	code, err := totp.GenerateCode(factor.Secret, now)
+	require.NoError(t, err)
+	for _, update := range []map[string]any{
+		{"locked_until": now.Add(time.Minute), "failed_attempts": common.MaxFailAttempts},
+		{"is_enabled": false, "locked_until": nil, "failed_attempts": 0},
+	} {
+		require.NoError(t, DB.Model(&TwoFA{}).Where("id = ?", factor.Id).Updates(update).Error)
+		accepted, err := factor.validateTOTPAndUpdateUsageAt(code, now)
+		require.NoError(t, err)
+		assert.False(t, accepted)
+		stored, err := GetTwoFAByUserId(factor.UserId)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Zero(t, stored.LastUsedStep)
+		assert.Equal(t, update["failed_attempts"], stored.FailedAttempts)
+	}
 }
 
 func TestUpdatePasskeyAssertionStateCannotRewriteRegistrationIdentity(t *testing.T) {

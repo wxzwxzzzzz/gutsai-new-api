@@ -285,28 +285,35 @@ func (t *TwoFA) validateTOTPAndUpdateUsageAt(code string, now time.Time) (bool, 
 	if t.LockedUntil != nil && now.Before(*t.LockedUntil) {
 		return false, fmt.Errorf("the account is locked, retry after %v", t.LockedUntil.Format("2006-01-02 15:04:05"))
 	}
-
-	step, valid := common.ValidateTOTPCodeWithStep(t.Secret, code, now)
-	if !valid || step <= t.LastUsedStep {
+	if !t.IsEnabled {
+		return false, ErrTwoFANotEnabled
+	}
+	accepted, err := t.consumeTOTP(DB, code, now)
+	if errors.Is(err, ErrTwoFACodeInvalid) {
 		return false, t.IncrementFailedAttempts()
 	}
+	return accepted, err
+}
 
-	// The database is shared even when verifiers use independent caches.
-	// Recheck lockout and step on the write, including concurrent attempts.
-	result := DB.Model(&TwoFA{}).
-		Where("id = ? AND user_id = ? AND is_enabled = ? AND last_used_step < ?", t.Id, t.UserId, true, step).
+// Enrollment and login consume a step with the same conditional write.
+// A valid duplicate or a stale factor must not count as an incorrect guess.
+func (t *TwoFA) consumeTOTP(tx *gorm.DB, code string, now time.Time) (bool, error) {
+	step, valid := common.ValidateTOTPCodeWithStep(t.Secret, code, now)
+	if !valid {
+		return false, ErrTwoFACodeInvalid
+	}
+	result := tx.Model(&TwoFA{}).
+		Where("id = ? AND user_id = ? AND is_enabled = ? AND last_used_step < ?", t.Id, t.UserId, t.IsEnabled, step).
 		Where("locked_until IS NULL OR locked_until <= ?", now).
 		Updates(map[string]any{
-			"failed_attempts": 0, "locked_until": nil,
+			"is_enabled": true, "failed_attempts": 0, "locked_until": nil,
 			"last_used_at": now, "last_used_step": step,
 		})
-	if result.Error != nil {
+	if result.Error != nil || result.RowsAffected != 1 {
 		return false, result.Error
 	}
-	if result.RowsAffected == 0 {
-		return false, t.IncrementFailedAttempts()
-	}
 
+	t.IsEnabled = true
 	t.FailedAttempts = 0
 	t.LockedUntil = nil
 	t.LastUsedAt = &now

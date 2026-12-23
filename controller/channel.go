@@ -72,43 +72,52 @@ func parseStatusFilter(statusParam string) int {
 	}
 }
 
-func prepareChannelResponse(c *gin.Context, channels ...*model.Channel) {
+type channelResponse struct {
+	model.Channel
+	HasParamOverride bool `json:"has_param_override,omitempty"`
+}
+
+func channelsForReader(c *gin.Context, channels []*model.Channel) []channelResponse {
 	canEditSensitive := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
+	views := make([]channelResponse, 0, len(channels))
 	for _, channel := range channels {
-		if channel == nil {
-			continue
-		}
-		// Complete keys are only returned by the separately verified key endpoint.
-		channel.Key = ""
-		channel.OtherInfo = common.PublicErrorFieldsJSON(channel.OtherInfo)
-		channel.BalanceDetail = channel.GetBalanceDetail()
-		if channel.ChannelInfo.IsMultiKey {
-			channel.ChannelInfo.MultiKeyDisabledReason = nil
-			channel.ChannelInfo.MultiKeyDisabledTime = nil
-		}
-		if !canEditSensitive {
-			redactChannelSettings(channel)
-			continue
-		}
-		// Writers see the actual override. A response-only flag copied into
-		// stored settings must not turn the warning on when it is absent.
-		if channel.Setting == nil || *channel.Setting == "" {
-			continue
-		}
-		var fields map[string]json.RawMessage
-		if common.UnmarshalJsonStr(*channel.Setting, &fields) == nil && fields["has_param_override"] != nil {
-			delete(fields, "has_param_override")
-			if data, err := common.Marshal(fields); err == nil {
-				channel.Setting = common.GetPointer(string(data))
-			}
+		if channel != nil {
+			views = append(views, channelForReader(channel, canEditSensitive))
 		}
 	}
+	return views
+}
+
+// Project a copy so redaction never changes a shared channel.
+func channelForReader(stored *model.Channel, canEditSensitive bool) channelResponse {
+	view := channelResponse{Channel: *stored}
+	view.Key = ""
+	view.OtherInfo = common.PublicErrorFieldsJSON(view.OtherInfo)
+	view.BalanceDetail = view.GetBalanceDetail()
+	view.ChannelInfo.MultiKeyDisabledReason = nil
+	view.ChannelInfo.MultiKeyDisabledTime = nil
+	view.HasParamOverride = view.ParamOverride != nil && strings.TrimSpace(*view.ParamOverride) != ""
+	if !canEditSensitive {
+		redactChannelSettings(&view)
+		return view
+	}
+	// Ignore display flags copied into settings by older clients.
+	if view.Setting == nil || *view.Setting == "" {
+		return view
+	}
+	var fields map[string]json.RawMessage
+	if common.UnmarshalJsonStr(*view.Setting, &fields) == nil && fields["has_param_override"] != nil {
+		delete(fields, "has_param_override")
+		if data, err := common.Marshal(fields); err == nil {
+			view.Setting = common.GetPointer(string(data))
+		}
+	}
+	return view
 }
 
 // Keep the plugin identities, request indicators and staged model metadata.
 // Do not call GetSetting or GetOtherSettings here: they can write back on invalid JSON.
-func redactChannelSettings(channel *model.Channel) {
-	hasParamOverride := channel.ParamOverride != nil && strings.TrimSpace(*channel.ParamOverride) != ""
+func redactChannelSettings(channel *channelResponse) {
 	channel.ParamOverride = nil
 	channel.HeaderOverride = nil
 	channel.Other = ""
@@ -134,8 +143,9 @@ func redactChannelSettings(channel *model.Channel) {
 		// A malformed value may have populated only part of the struct.
 		visible = channelReadSetting{}
 	}
-	visible.HasParamOverride = hasParamOverride
-	if setting != nil || hasParamOverride {
+	// Older consoles read the indicator inside setting.
+	visible.HasParamOverride = channel.HasParamOverride
+	if setting != nil || channel.HasParamOverride {
 		if data, err := common.Marshal(visible); err == nil {
 			channel.Setting = common.GetPointer(string(data))
 		}
@@ -366,8 +376,6 @@ func GetAllChannels(c *gin.Context) {
 		}
 	}
 
-	prepareChannelResponse(c, channelData...)
-
 	countQuery := buildChannelListQuery(groupFilter, statusFilter, -1)
 	var results []struct {
 		Type  int64
@@ -383,7 +391,7 @@ func GetAllChannels(c *gin.Context) {
 		typeCounts[r.Type] = r.Count
 	}
 	common.ApiSuccess(c, gin.H{
-		"items":       channelData,
+		"items":       channelsForReader(c, channelData),
 		"total":       total,
 		"page":        pageInfo.GetPage(),
 		"page_size":   pageInfo.GetPageSize(),
@@ -559,13 +567,11 @@ func SearchChannels(c *gin.Context) {
 
 	pagedData := channelData[startIdx:endIdx]
 
-	prepareChannelResponse(c, pagedData...)
-
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
 		"data": gin.H{
-			"items":       pagedData,
+			"items":       channelsForReader(c, pagedData),
 			"total":       total,
 			"type_counts": typeCounts,
 		},
@@ -584,12 +590,8 @@ func GetChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	prepareChannelResponse(c, channel)
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    channel,
-	})
+	canEditSensitive := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
+	common.ApiSuccess(c, channelForReader(channel, canEditSensitive))
 	return
 }
 
@@ -1355,8 +1357,8 @@ func UpdateChannel(c *gin.Context) {
 	// Always copy the original ChannelInfo so that fields like IsMultiKey and MultiKeySize are retained.
 	channel.ChannelInfo = originChannel.ChannelInfo
 
-	if channelHasSensitiveChanges(&channel, originChannel, requestData) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+	canEditSensitive := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
+	if channelHasSensitiveChanges(&channel, originChannel, requestData) && !canEditSensitive {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
@@ -1550,7 +1552,7 @@ func UpdateChannel(c *gin.Context) {
 		updateAudit["base_url_source"] = "plugin_default"
 	}
 	recordManageAudit(c, "channel.update", updateAudit)
-	prepareChannelResponse(c, &channel.Channel)
+	channel.Channel = channelForReader(&channel.Channel, canEditSensitive).Channel
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -2071,13 +2073,12 @@ func ManageMultiKeys(c *gin.Context) {
 				}
 			}
 
-			// Never add a suffix to the prefix exposed by older previews.
-			// Keep short keys completely masked, including multibyte keys.
+			// Keep short keys fully masked and never split a UTF-8 character.
 			keyPreview := "********"
 			if preview, ok := service.PluginCredentialPreview(key); ok {
 				keyPreview = preview
-			} else if utf8.RuneCountInString(key) > 20 && utf8.ValidString(key[:10]) {
-				keyPreview = key[:10] + "..."
+			} else if utf8.RuneCountInString(key) > 20 && utf8.ValidString(key[:4]) {
+				keyPreview = key[:4] + "****"
 			}
 
 			allKeyStatusList = append(allKeyStatusList, KeyStatus{
