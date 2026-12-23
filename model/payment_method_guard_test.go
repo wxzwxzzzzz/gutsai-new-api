@@ -1,12 +1,19 @@
 package model
 
 import (
+	"fmt"
+	"math"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
 )
 
 func insertUserForPaymentGuardTest(t *testing.T, id int, quota int) *User {
@@ -351,5 +358,179 @@ func TestRechargeEpayEnforcesFinalWalletQuotaLimit(t *testing.T) {
 			assert.Equal(t, tc.wantQuota, getUserQuotaForPaymentGuardTest(t, user.Id))
 			assert.Equal(t, tc.wantStatus, getTopUpStatusForPaymentGuardTest(t, order.TradeNo))
 		})
+	}
+}
+
+// Use real database transactions for the same order units on the callback
+// and manual paths; no payment provider is contacted.
+func TestTopUpUnitsDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []struct {
+		name common.DatabaseType
+		env  string
+	}{
+		{common.DatabaseTypeSQLite, ""},
+		{common.DatabaseTypeMySQL, "TEST_TOPUP_UNITS_MYSQL_DSN"},
+		{common.DatabaseTypePostgreSQL, "TEST_TOPUP_UNITS_POSTGRES_DSN"},
+	} {
+		t.Run(string(dialect.name), func(t *testing.T) {
+			var driver gorm.Dialector = sqlite.Open(":memory:")
+			if dialect.env != "" {
+				dsn := os.Getenv(dialect.env)
+				if dsn == "" {
+					t.Skip(dialect.env + " requires a dedicated empty test database")
+				}
+				switch dialect.name {
+				case common.DatabaseTypeMySQL:
+					driver = mysql.Open(dsn)
+				case common.DatabaseTypePostgreSQL:
+					driver = postgres.Open(dsn)
+				}
+			}
+			db, err := gorm.Open(driver, &gorm.Config{})
+			require.NoError(t, err)
+			conn, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, conn.Close()) })
+			conn.SetMaxOpenConns(1)
+			tables, err := db.Migrator().GetTables()
+			require.NoError(t, err)
+			require.Empty(t, tables, "the test requires an empty database")
+			require.NoError(t, db.AutoMigrate(&User{}, &TopUp{}, &Log{}))
+
+			oldDB, oldLogDB := DB, LOG_DB
+			oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+			DB, LOG_DB = db, db
+			common.SetDatabaseTypes(dialect.name, dialect.name)
+			initCol()
+			t.Cleanup(func() {
+				DB, LOG_DB = oldDB, oldLogDB
+				common.SetDatabaseTypes(oldMainType, oldLogType)
+				initCol()
+			})
+			query := "SELECT version()"
+			if dialect.name == common.DatabaseTypeSQLite {
+				query = "SELECT sqlite_version()"
+			}
+			var version string
+			require.NoError(t, db.Raw(query).Scan(&version).Error)
+			t.Logf("database: %s", version)
+			runTopUpUnitsCases(t)
+		})
+	}
+}
+
+func runTopUpUnitsCases(t *testing.T) {
+	const unit = 500_000
+	for i, tc := range []struct {
+		name        string
+		prefix      string
+		provider    string
+		method      string
+		amount      int64
+		money       float64
+		base, bonus int
+		current     int
+		quotaUnit   float64
+		credited    int
+		wantErr     error
+	}{
+		{name: "creem raw quota", prefix: "ref_", provider: PaymentProviderCreem, method: PaymentMethodCreem, amount: unit, money: 9.99, credited: unit},
+		{name: "stripe effective money", prefix: "stripe_", provider: PaymentProviderStripe, method: PaymentMethodStripe, amount: 2, money: 3.5, credited: 1_750_000},
+		{name: "epay purchased units not paid yuan", prefix: "USR1NO", provider: PaymentProviderEpay, method: "alipay", amount: 2, money: 14.12, credited: 2 * unit},
+		{name: "epay uses both recorded quota fields", prefix: "USR1NO", provider: PaymentProviderEpay, method: "wxpay", amount: 100, money: 100.004, base: 100 * unit, bonus: 5 * unit, quotaUnit: 900_000, credited: 105 * unit},
+		{name: "waffo purchased units", prefix: "WAFFO", provider: PaymentProviderWaffo, method: PaymentMethodWaffo, amount: 3, money: 8, credited: 3 * unit},
+		{name: "waffo pancake purchased units", prefix: "PANCAKE", provider: PaymentProviderWaffoPancake, method: PaymentMethodWaffoPancake, amount: 4, money: 9.99, credited: 4 * unit},
+		{name: "legacy ref creem", prefix: "ref_", method: PaymentMethodCreem, amount: unit, money: 9.99, credited: unit},
+		{name: "legacy ref stripe", prefix: "ref_", method: PaymentMethodStripe, amount: 2, money: 3.5, credited: 1_750_000},
+		{name: "legacy epay with stripe method", prefix: "USR1NO", method: PaymentMethodStripe, amount: 2, money: 14, credited: 2 * unit},
+		{name: "legacy epay with creem method", prefix: "USR1NO", method: PaymentMethodCreem, amount: 2, money: 14, credited: 2 * unit},
+		{name: "ambiguous legacy ref", prefix: "ref_", amount: unit, money: 9.99, wantErr: ErrInvalidTopUpQuota},
+		{name: "partial epay snapshot", prefix: "USR1NO", provider: PaymentProviderEpay, method: "alipay", amount: 100, money: 100, base: 100 * unit, wantErr: ErrInvalidTopUpQuota},
+		{name: "zero creem quota", prefix: "ref_", provider: PaymentProviderCreem, method: PaymentMethodCreem, money: 9.99, wantErr: ErrInvalidTopUpQuota},
+		{name: "creem conversion overflow", prefix: "ref_", provider: PaymentProviderCreem, method: PaymentMethodCreem, amount: int64(common.MaxWalletQuota) + 1, money: 9.99, wantErr: ErrInvalidTopUpQuota},
+		{name: "creem wallet ceiling", prefix: "ref_", provider: PaymentProviderCreem, method: PaymentMethodCreem, amount: unit, money: 9.99, current: common.MaxWalletQuota - unit + 1, wantErr: ErrTopUpQuotaLimitExceeded},
+		{name: "negative epay units and scaler", prefix: "USR1NO", provider: PaymentProviderEpay, method: "alipay", amount: -2, money: 14, quotaUnit: -unit, wantErr: ErrInvalidTopUpQuota},
+		{name: "negative stripe money and scaler", prefix: "stripe_", provider: PaymentProviderStripe, method: PaymentMethodStripe, amount: 2, money: -3.5, quotaUnit: -unit, wantErr: ErrInvalidTopUpQuota},
+		{name: "stripe nonfinite scaler", prefix: "stripe_", provider: PaymentProviderStripe, method: PaymentMethodStripe, amount: 2, money: 3.5, quotaUnit: math.NaN(), wantErr: ErrInvalidTopUpQuota},
+		{name: "epay nonfinite scaler", prefix: "USR1NO", provider: PaymentProviderEpay, method: "alipay", amount: 2, money: 14, quotaUnit: math.Inf(1), wantErr: ErrInvalidTopUpQuota},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := common.QuotaPerUnit
+			t.Cleanup(func() { common.QuotaPerUnit = old })
+			common.QuotaPerUnit = unit
+			if tc.quotaUnit != 0 {
+				common.QuotaPerUnit = tc.quotaUnit
+			}
+			user := User{Username: fmt.Sprintf("topup-units-%d", i), AffCode: fmt.Sprintf("units%d", i), Quota: tc.current}
+			require.NoError(t, DB.Create(&user).Error)
+			order := TopUp{UserId: user.Id, TradeNo: fmt.Sprintf("%smanual_%d", tc.prefix, i),
+				PaymentProvider: tc.provider, PaymentMethod: tc.method, Amount: tc.amount, Money: tc.money,
+				BaseQuota: tc.base, BonusQuota: tc.bonus, Status: common.TopUpStatusPending}
+			require.NoError(t, order.Insert())
+
+			err := ManualCompleteTopUp(order.TradeNo, "127.0.0.1")
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				assert.Equal(t, tc.current, getUserQuotaForPaymentGuardTest(t, user.Id))
+				saved := GetTopUpByTradeNo(order.TradeNo)
+				require.NotNil(t, saved)
+				assert.Equal(t, common.TopUpStatusPending, saved.Status)
+				assert.Zero(t, saved.CompleteTime)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.current+tc.credited, getUserQuotaForPaymentGuardTest(t, user.Id))
+			saved := GetTopUpByTradeNo(order.TradeNo)
+			require.NotNil(t, saved)
+			assert.Equal(t, common.TopUpStatusSuccess, saved.Status)
+			assert.Positive(t, saved.CompleteTime)
+			assert.Equal(t, tc.money, saved.Money)
+			assert.Equal(t, tc.amount, saved.Amount)
+			assert.Equal(t, tc.base, saved.BaseQuota)
+			assert.Equal(t, tc.bonus, saved.BonusQuota)
+			require.NoError(t, ManualCompleteTopUp(order.TradeNo, "127.0.0.1"))
+			assert.Equal(t, tc.current+tc.credited, getUserQuotaForPaymentGuardTest(t, user.Id))
+
+			if tc.provider == "" {
+				return // The manual legacy inference never weakens callback provider guards.
+			}
+			callbackOrder := order
+			callbackOrder.Id = 0
+			callbackOrder.TradeNo = fmt.Sprintf("%scallback_%d", tc.prefix, i)
+			require.NoError(t, callbackOrder.Insert())
+			switch tc.provider {
+			case PaymentProviderCreem:
+				require.NoError(t, RechargeCreem(callbackOrder.TradeNo, "", "", "127.0.0.1"))
+			case PaymentProviderStripe:
+				require.NoError(t, Recharge(callbackOrder.TradeNo, "fixture", "127.0.0.1"))
+			case PaymentProviderEpay:
+				done, err := RechargeEpay(callbackOrder.TradeNo, tc.method, fmt.Sprintf("%.2f", tc.money), "127.0.0.1")
+				require.NoError(t, err)
+				assert.False(t, done)
+			case PaymentProviderWaffo:
+				require.NoError(t, RechargeWaffo(callbackOrder.TradeNo, "127.0.0.1"))
+			case PaymentProviderWaffoPancake:
+				require.NoError(t, RechargeWaffoPancake(callbackOrder.TradeNo))
+			default:
+				require.FailNow(t, "unknown fixture provider")
+			}
+			assert.Equal(t, tc.current+2*tc.credited, getUserQuotaForPaymentGuardTest(t, user.Id))
+			assert.Equal(t, common.TopUpStatusSuccess, getTopUpStatusForPaymentGuardTest(t, callbackOrder.TradeNo))
+			callbackSaved := GetTopUpByTradeNo(callbackOrder.TradeNo)
+			require.NotNil(t, callbackSaved)
+			assert.Equal(t, tc.money, callbackSaved.Money, "referral source remains the actual paid value")
+			assert.Equal(t, tc.bonus, callbackSaved.BonusQuota)
+		})
+	}
+}
+
+func TestTopUpCreditedQuotaRejectsNonFiniteStripeMoney(t *testing.T) {
+	for _, money := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		// Some stores cannot represent these values. Exercise conversion without
+		// requiring a database to persist an invalid checkout.
+		order := TopUp{PaymentProvider: PaymentProviderStripe, Money: money}
+		quota, err := order.creditedQuota()
+		require.ErrorIs(t, err, ErrInvalidTopUpQuota)
+		assert.Zero(t, quota)
 	}
 }

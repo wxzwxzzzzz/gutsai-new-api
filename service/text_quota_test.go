@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -45,7 +47,7 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 		{common.DatabaseTypePostgreSQL, "TEST_FIXED_POSTGRES_DSN", "TEST_FIXED_POSTGRES_LOG_DSN"},
 	} {
 		t.Run(string(dialect.name), func(t *testing.T) {
-			var driver gorm.Dialector = sqlite.Open(":memory:")
+			var driver gorm.Dialector = sqlite.Open(filepath.Join(t.TempDir(), "billing.db") + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
 			if dialect.env != "" {
 				dsn := os.Getenv(dialect.env)
 				if dsn == "" {
@@ -80,9 +82,15 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 			}
 			oldDB, oldLogDB := model.DB, model.LOG_DB
 			oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+			oldBatch := common.BatchUpdateEnabled
 			model.DB, model.LOG_DB = db, logDB
 			common.SetDatabaseTypes(dialect.name, dialect.name)
-			t.Cleanup(func() { model.DB, model.LOG_DB = oldDB, oldLogDB; common.SetDatabaseTypes(oldMainType, oldLogType) })
+			common.BatchUpdateEnabled = false
+			t.Cleanup(func() {
+				model.DB, model.LOG_DB = oldDB, oldLogDB
+				common.SetDatabaseTypes(oldMainType, oldLogType)
+				common.BatchUpdateEnabled = oldBatch
+			})
 			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}))
 			require.NoError(t, logDB.AutoMigrate(&model.Log{}))
 			versionQuery := "select version()"
@@ -94,19 +102,78 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 			t.Logf("database: %s", version)
 			runFixedPriceAccountingCases(t, db, logDB)
 			t.Run("settlement", runSettlementFailureCases)
+			t.Run("wallet cache refill during commit", testWalletCacheRefillDuringCommit)
+			t.Run("wallet reserve after independent settlement", testWalletReserveAfterIndependentSettlement)
 		})
 	}
 }
 
-// Run the hook after the real commit, before its caller sees the result.
+func testWalletCacheRefillDuringCommit(t *testing.T) {
+	db := model.DB
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	// A separate connection must see the pre-COMMIT balance.
+	sqlDB.SetMaxOpenConns(2)
+	t.Cleanup(func() { sqlDB.SetMaxOpenConns(1) })
+	user := model.User{Username: "wallet-refill", Quota: 900, AffCode: "refill"}
+	require.NoError(t, db.Create(&user).Error)
+	t.Cleanup(func() { require.NoError(t, db.Unscoped().Delete(&user).Error) })
+	useIndependentAuthSessionRedis(t)
+
+	var observed int
+	t.Run("settle", func(t *testing.T) {
+		hookSettlementCommit(t, func() error {
+			var err error
+			observed, err = model.GetUserQuota(user.Id, false)
+			return err
+		}, nil)
+		require.NoError(t, model.SettleWalletQuota(user.Id, 700, nil))
+	})
+	require.Equal(t, 900, observed)
+	balance, err := model.GetUserQuota(user.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, 200, balance)
+	ok, err := model.TryReserveUserQuota(user.Id, 600)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Equal(t, 200, getUserQuota(t, user.Id))
+}
+
+func testWalletReserveAfterIndependentSettlement(t *testing.T) {
+	db := model.DB
+	user := model.User{Username: "independent-wallet", Quota: 100, AffCode: "independent"}
+	require.NoError(t, db.Create(&user).Error)
+	t.Cleanup(func() { require.NoError(t, db.Unscoped().Delete(&user).Error) })
+	_, first, _, second := useIndependentAuthSessionRedis(t)
+	_, err := model.GetUserCache(user.Id)
+	require.NoError(t, err)
+	common.RDB = second
+	require.NoError(t, model.SettleWalletQuota(user.Id, 50, nil))
+	common.RDB = first
+	ok, err := model.TryReserveUserQuota(user.Id, 60)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Equal(t, 50, getUserQuota(t, user.Id))
+	cached, err := model.GetUserQuota(user.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, 50, cached, "the stale direct-only cache is reloaded from SQL")
+	ok, err = model.TryReserveUserQuota(user.Id, 50)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Zero(t, getUserQuota(t, user.Id))
+}
+
+// Control cache reads on either side of the real commit.
 type settlementTestPool struct {
 	*sql.DB
-	afterCommit func() error
+	beforeCommit func() error
+	afterCommit  func() error
 }
 
 type settlementTestTx struct {
 	*sql.Tx
-	afterCommit func() error
+	beforeCommit func() error
+	afterCommit  func() error
 }
 
 func (p settlementTestPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
@@ -114,24 +181,33 @@ func (p settlementTestPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (g
 	if err != nil {
 		return nil, err
 	}
-	return &settlementTestTx{tx, p.afterCommit}, nil
+	return &settlementTestTx{tx, p.beforeCommit, p.afterCommit}, nil
 }
 
 func (tx settlementTestTx) Commit() error {
+	if tx.beforeCommit != nil {
+		if err := tx.beforeCommit(); err != nil {
+			_ = tx.Tx.Rollback()
+			return err
+		}
+	}
 	if err := tx.Tx.Commit(); err != nil {
 		return err
 	}
-	return tx.afterCommit()
+	if tx.afterCommit != nil {
+		return tx.afterCommit()
+	}
+	return nil
 }
 
-func hookSettlementCommit(t *testing.T, hook func() error) {
+func hookSettlementCommit(t *testing.T, before, after func() error) {
 	t.Helper()
 	db := model.DB
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	original := db.Statement.ConnPool
 	t.Cleanup(func() { db.Statement.ConnPool = original })
-	db.Statement.ConnPool = &settlementTestPool{sqlDB, hook}
+	db.Statement.ConnPool = &settlementTestPool{sqlDB, before, after}
 }
 
 func loseSettlementAcknowledgement() error {
@@ -163,7 +239,7 @@ func TestSettlementAfterCacheReload(t *testing.T) {
 	require.NoError(t, err)
 	_, err = model.GetTokenByKey(key, false)
 	require.NoError(t, err)
-	hookSettlementCommit(t, func() error {
+	hookSettlementCommit(t, nil, func() error {
 		server.FlushAll()
 		_, err := model.GetUserCache(id)
 		if err != nil {
@@ -212,6 +288,53 @@ func TestSettlementWithIndependentRedis(t *testing.T) {
 	token, err := model.GetTokenByKey(key, false)
 	require.NoError(t, err)
 	assert.Equal(t, 80, token.RemainQuota)
+
+	// The first instance can provisionally reserve a token against its own
+	// Redis, but SQL must reject the stale wallet and restore that token.
+	common.RDB = first
+	info := &relaycommon.RelayInfo{UserId: id, TokenId: id, TokenKey: key, ForcePreConsume: true}
+	info.UserSetting.BillingPreference = "wallet_only"
+	apiErr := PreConsumeBilling(newBillingTestContext(t), 60, info)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, types.ErrorCodeInsufficientUserQuota, apiErr.GetErrorCode())
+	assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+	assert.Nil(t, info.Billing)
+	assert.Equal(t, 50, getUserQuota(t, id))
+	assert.Equal(t, 50, getTokenRemainQuota(t, id))
+	assert.Equal(t, 50, getTokenUsedQuota(t, id))
+	token, err = model.GetTokenByKey(key, false)
+	require.NoError(t, err)
+	assert.Equal(t, 70, token.RemainQuota)
+	assert.Equal(t, 30, token.UsedQuota)
+}
+
+func TestWalletRefillWithConcurrentBatchSettlement(t *testing.T) {
+	truncate(t)
+	const id = 978
+	seedUser(t, id, 100)
+	useIndependentAuthSessionRedis(t)
+	previousBatch := common.BatchUpdateEnabled
+	common.BatchUpdateEnabled = false
+	t.Cleanup(func() { common.BatchUpdateEnabled = previousBatch })
+
+	t.Run("preserve the new claimed generation", func(t *testing.T) {
+		hookSettlementCommit(t, nil, func() error {
+			if _, err := model.GetUserCache(id); err != nil {
+				return err
+			}
+			common.BatchUpdateEnabled = true
+			defer func() { common.BatchUpdateEnabled = false }()
+			return model.SettleWalletQuota(id, 60, nil)
+		})
+		require.NoError(t, model.SettleWalletQuota(id, 10, nil))
+	})
+	// Restore the isolated test queue; this must not flush any SQL writes.
+	common.BatchUpdateEnabled = true
+	t.Cleanup(func() { require.NoError(t, model.SettleWalletQuota(id, -60, nil)) })
+	assert.Equal(t, 90, getUserQuota(t, id))
+	balance, err := model.GetUserQuota(id, false)
+	require.NoError(t, err)
+	assert.Equal(t, 30, balance)
 }
 
 func TestRealtimeSettlement(t *testing.T) {
@@ -251,7 +374,7 @@ func TestRealtimeSettlement(t *testing.T) {
 	info.RealtimeChargedQuota = 0
 	require.Nil(t, PreConsumeBilling(ctx, 5, info))
 	t.Run("lost acknowledgement", func(t *testing.T) {
-		hookSettlementCommit(t, loseSettlementAcknowledgement)
+		hookSettlementCommit(t, nil, loseSettlementAcknowledgement)
 		_, err := PreWssConsumeQuota(ctx, info, usage)
 		require.ErrorIs(t, err, model.ErrSettlementCommitUnknown)
 	})
@@ -367,7 +490,7 @@ func runSettlementFailureCases(t *testing.T) {
 				common.BatchUpdateEnabled = tc.batch
 				t.Cleanup(func() { common.BatchUpdateEnabled = previousBatch })
 				t.Run("lost acknowledgement", func(t *testing.T) {
-					hookSettlementCommit(t, loseSettlementAcknowledgement)
+					hookSettlementCommit(t, nil, loseSettlementAcknowledgement)
 					require.ErrorIs(t, SettleBilling(ctx, info, tc.actual), model.ErrSettlementCommitUnknown)
 				})
 				require.ErrorIs(t, info.Billing.Settle(tc.actual), model.ErrSettlementCommitUnknown)

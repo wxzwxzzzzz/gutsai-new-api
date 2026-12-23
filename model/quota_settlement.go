@@ -38,9 +38,22 @@ if redis.call('HGET', KEYS[1], 'QuotaGeneration') ~= ARGV[4] then
 end
 `
 
-func settlementCacheGenerations(walletID int, token *SettlementToken) (string, string) {
+// A refill racing COMMIT can have read either side of the transaction.
+// Discard only an untouched snapshot. Never replace a claimed live counter.
+const settleWalletCacheScript = `
+if redis.call('HEXISTS', KEYS[1], 'QuotaGeneration') == 0 then
+  if redis.call('HEXISTS', KEYS[1], 'Quota') == 1 then
+    redis.call('DEL', KEYS[1])
+  end
+  return -1
+end
+` + matchQuotaGeneration + userQuotaDeltaScript
+
+// Nil means skip wallet Redis (disabled or unavailable); an empty value is
+// a confirmed cache miss that may be followed by a refill before COMMIT.
+func settlementCacheGenerations(walletID int, token *SettlementToken) (*string, string) {
 	if !common.RedisEnabled || (walletID == 0 && token == nil) {
-		return "", ""
+		return nil, ""
 	}
 	// Both rows may be locked until COMMIT. Bound this single Redis round trip.
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
@@ -58,9 +71,12 @@ func settlementCacheGenerations(walletID int, token *SettlementToken) (string, s
 	if err != nil {
 		common.SysError(common.LogText("failed to identify quota cache generations: %s", err))
 	}
-	var userGeneration, tokenGeneration string
+	var userGeneration *string
+	var tokenGeneration string
 	if wallet != nil {
-		userGeneration, _ = wallet.Text()
+		if generation, err := wallet.Text(); err == nil {
+			userGeneration = &generation
+		}
 	}
 	if tokenHash != nil {
 		tokenGeneration, _ = tokenHash.Text()
@@ -125,7 +141,8 @@ func settleQuota(delta int64, token *SettlementToken, walletID int, subscription
 		return nil
 	}
 
-	var userGeneration, tokenGeneration string
+	var userGeneration *string
+	var tokenGeneration string
 	// Never send a paired adjustment to two independent batch queues.
 	for attempt := range 2 {
 		tokenWriteFailed := false
@@ -168,9 +185,9 @@ func settleQuota(delta int64, token *SettlementToken, walletID int, subscription
 	// Apply a delta only to the same live counters. Never replace a balance
 	// that may include reservations from other requests or other instances.
 	ctx := context.Background()
-	if userGeneration != "" {
-		if err := common.RDB.Eval(ctx, matchQuotaGeneration+userQuotaDeltaScript,
-			[]string{getUserCacheKey(walletID)}, -delta, walletID, userCacheSchemaVersion, userGeneration).Err(); err != nil {
+	if userGeneration != nil {
+		if err := common.RDB.Eval(ctx, settleWalletCacheScript,
+			[]string{getUserCacheKey(walletID)}, -delta, walletID, userCacheSchemaVersion, *userGeneration, false).Err(); err != nil {
 			common.SysError(common.LogText("failed to sync settlement for user %d: %s", walletID, err))
 		}
 	}
